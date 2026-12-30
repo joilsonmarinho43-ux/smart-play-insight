@@ -1,0 +1,133 @@
+name: Read-only connection health
+on:
+  push:
+    branches: ["ops/wa-health-20261229"]
+    paths: [".github/workflows/wa-health-20261229.yml"]
+permissions: {}
+jobs:
+  connection-health:
+    if: github.repository == 'joilsonmarinho43-ux/smart-play-insight' && github.actor == github.repository_owner && github.run_attempt == 1 && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Classify Docker state and connection events
+        shell: bash
+        env:
+          VPS_HOST: ${{ secrets.NEXUS_VPS_HOST }}
+          VPS_USER: ${{ secrets.NEXUS_VPS_USER }}
+          VPS_PORT: ${{ secrets.NEXUS_VPS_PORT }}
+          VPS_SSH_KEY: ${{ secrets.NEXUS_VPS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          set +x
+          if [[ -z "$VPS_HOST" || -z "$VPS_USER" || -z "$VPS_SSH_KEY" ]]; then
+            echo "CHECK connection_not_configured"
+            exit 1
+          fi
+          [[ "$VPS_HOST" =~ ^[a-zA-Z0-9:][a-zA-Z0-9.:-]*$ && "$VPS_USER" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ && "${VPS_PORT:-22}" =~ ^[0-9]{1,5}$ ]] || exit 2
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -f "$work/key" "$work/known_hosts" "$work/known_hosts.old"; rmdir "$work" || true' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" > "$work/key"
+          unset VPS_SSH_KEY
+          if ! summary=$(timeout 80 ssh -T -i "$work/key" -p "${VPS_PORT:-22}" -l "$VPS_USER" \
+              -o ConnectTimeout=12 -o ConnectionAttempts=1 -o IdentitiesOnly=yes -o BatchMode=yes \
+              -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$work/known_hosts" \
+              -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no -o LogLevel=ERROR \
+              "$VPS_HOST" 'python3 -I -B -' 2>/dev/null <<'PYTHON'
+          import datetime as dt
+          import re
+          import subprocess as sp
+
+          def docker(*args):
+              return sp.check_output(["docker", *args], timeout=12, stderr=sp.DEVNULL, text=True).strip()
+
+          # Print only fixed labels. No names, messages, URLs, IPs or raw log lines.
+          rules = {
+              "closed": r"connection closed|not connection|noconnection",
+              "reconnecting": r"evaluating reconnection|reconnecting in ",
+              "retries_exhausted": r"automatic reconnect limit reached",
+              "session_replaced": r"connectionreplaced|conflict.{0,35}replaced",
+              "logged_out": r"loggedout|logged out|device_removed|stored credentials were rejected",
+              "logout_event": r"logout\.instance|instance/logout/|logoutinstance|instance logout",
+              "session_removed": r"instance/delete/|deleteinstance|remove\.instance",
+              "restart_event": r"restarting instance|instance/restart/|restartconnection",
+              "bad_session": r"badsession|invalid session",
+              "network_error": r"etimedout|econnreset|econnrefused|eai_again|connection lost",
+              "store_error": r"no record was found for an update|record to update not found",
+              "db_disconnected": r"prismaclientinitializationerror|can't reach database server",
+              "new_qr": r"waiting for qr code generation|qrcode\.updated",
+              "open": r"connected to whatsapp|connection opened|whatsapp connected"
+          }
+          patterns = [(re.compile(expr, re.I), name) for name, expr in rules.items()]
+          reason = re.compile(r'(?:disconnectionreasoncode|statusreason|skipping reconnection for status code)["\s:=]+(401|403|408|411|428|440|500|503|515|516)\b', re.I)
+          code = re.compile(r'statuscode["\s:=]+(401|403|408|411|428|440|500|503|515|516)\b', re.I)
+          ansi = re.compile(r'\x1b\[[0-9;]*[mK]')
+
+          def inspect_events(name):
+              proc = sp.Popen(["docker","logs","--since","48h","--timestamps","--tail","30000",name],
+                              stdin=sp.DEVNULL, stdout=sp.PIPE,stderr=sp.STDOUT)
+              found = {}
+              latest = []
+              previous = ""
+              for raw in proc.stdout:
+                  line = ansi.sub("", raw[:4096].decode("utf-8", "ignore"))
+                  if not re.match(r'^\d{4}-\d\d-\d\dT\d\d:',line):
+                      continue
+                  hits = [label for pat,label in patterns if pat.search(line)]
+                  value = reason.search(line)
+                  if not value and re.search("evaluating reconnection|automatic reconnect limit reached|lastdisconnect",previous+line,re.I):
+                      value = code.search(line)
+                  previous=line if len(line)<500 else ""
+                  if value:
+                      hits.append("reason_"+value.group(1))
+                  for label in hits:
+                      if label not in found:
+                          found[label]=0
+                      found[label]+=1
+                      if not latest or latest[-1]!=label:
+                          latest=(latest+[label])[-12:]
+              if proc.wait()!=0:
+                  print("CHECK logs_unavailable")
+                  return
+              if not found:
+                  print("CHECK no_matching_events")
+              for label,total in sorted(found.items()):
+                  print("CHECK",label,"one" if total==1 else "multiple")
+              if latest:
+                  print("CHECK order"," ".join(latest))
+
+          names=docker("ps","-a","--format","{{.Names}}").splitlines()
+          targets=[n for n in names if re.fullmatch(r'(?:funecob[-_])?evolution(?:[-_]lab)?(?:[-_]api)?(?:[-_]\d+)?',n,re.I)]
+          if not targets:
+              print("CHECK service_not_found")
+          for name in targets[:4]:
+              status,restarts,oom,started=docker("inspect","--format","{{.State.Status}} {{.RestartCount}} {{.State.OOMKilled}} {{.State.StartedAt}}",name).split()
+              print("CHECK service",status if status in ("exited","running","restarting","paused","dead","created") else "unknown")
+              if int(restarts)>0:
+                  print("CHECK prior_restart")
+              if oom=="true":
+                  print("CHECK out_of_memory")
+              if status=="running":
+                  age=dt.datetime.now(dt.timezone.utc)-dt.datetime.strptime(started[:19],"%Y-%m-%dT%H:%M:%S").replace(tzinfo=dt.timezone.utc)
+                  print("CHECK", "started_within_48h" if age.total_seconds()<172800 else "up_over_48h")
+                  inspect_events(name)
+          print("CHECK complete")
+          PYTHON
+          ); then
+            echo "CHECK connection_or_diagnostic_failed"
+            exit 1
+          fi
+          # A second allow-list on the runner prevents accidental output from remote login scripts.
+          python3 -I -B -c '
+          import sys
+          allowed=set("service running exited restarting paused created dead unknown prior_restart out_of_memory started_within_48h up_over_48h service_not_found no_matching_events logs_unavailable complete closed reconnecting retries_exhausted session_replaced logged_out logout_event session_removed restart_event bad_session network_error store_error db_disconnected new_qr open one multiple order reason_401 reason_403 reason_408 reason_411 reason_428 reason_440 reason_500 reason_503 reason_515 reason_516".split())
+          complete=False
+          for line in sys.stdin:
+              parts=line.split()
+              if 1<len(parts)<=14 and parts[0]=="CHECK" and set(parts[1:])<=allowed:
+                  print(*parts)
+                  complete |= parts==["CHECK","complete"]
+          if not complete:
+              sys.exit(1)
+          ' <<< "$summary"

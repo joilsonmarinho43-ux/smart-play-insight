@@ -8,136 +8,60 @@ jobs:
   connection-health:
     if: github.repository == 'joilsonmarinho43-ux/smart-play-insight' && github.actor == github.repository_owner && github.run_attempt == 1 && !github.event.deleted
     runs-on: ubuntu-latest
-    timeout-minutes: 11
+    timeout-minutes: 5
     steps:
-      - name: Build and verify the proposed web release in isolation
+      - name: Validate the size and format of synthetic photos in a clean browser
         shell: bash
-        env:
-          VPS_HOST: ${{ secrets.NEXUS_VPS_HOST }}
-          VPS_USER: ${{ secrets.NEXUS_VPS_USER }}
-          VPS_PORT: ${{ secrets.NEXUS_VPS_PORT }}
-          VPS_SSH_KEY: ${{ secrets.NEXUS_VPS_SSH_KEY }}
         run: |
           set -euo pipefail
-          set +x
-          if [[ -z "$VPS_HOST" || -z "$VPS_USER" || -z "$VPS_SSH_KEY" ]]; then
-            echo "CHECK connection_not_configured"
-            exit 1
-          fi
-          [[ "$VPS_HOST" =~ ^[a-zA-Z0-9:][a-zA-Z0-9.:-]*$ && "$VPS_USER" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ && "${VPS_PORT:-22}" =~ ^[0-9]{1,5}$ ]] || exit 2
-          umask 077
           work=$(mktemp -d)
-          trap 'rm -f "$work/key" "$work/known_hosts" "$work/known_hosts.old"; rmdir "$work" || true' EXIT
-          printf '%s\n' "$VPS_SSH_KEY" > "$work/key"
-          unset VPS_SSH_KEY
-          if ! summary=$(timeout 540 ssh -T -i "$work/key" -p "${VPS_PORT:-22}" -l "$VPS_USER" \
-              -o ConnectTimeout=12 -o ConnectionAttempts=1 -o IdentitiesOnly=yes -o BatchMode=yes \
-              -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$work/known_hosts" \
-              -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no -o LogLevel=ERROR \
-              "$VPS_HOST" 'python3 -I -B -' 2>/dev/null <<'PYTHON'
-          import subprocess as sp
-          import re, datetime as dt, time
-          def local(args,data=None,wait=12):
-              return sp.check_output(["docker",*args],input=data,timeout=wait,stderr=sp.DEVNULL,text=True).strip()
-          def db(service,sql):
-              stmt="BEGIN READ ONLY; SET LOCAL statement_timeout='2500ms'; SET LOCAL lock_timeout='500ms'; "+sql+"; ROLLBACK;"
-              cli='exec psql -X -w -qAt -v ON_ERROR_STOP=1 -U "$'+'{POSTGRES_USER:-postgres}" -d "$'+'{POSTGRES_DB:-postgres}"'
-              return local(["exec","-i","-u","postgres",service,"sh","-c",cli],stmt)
-          def emitted(category,*parts):
-              print("CHECK",category,*parts)
-          def age(ts):
-              delta=time.time()-float(ts)
-              return "lt_1h" if delta<3600 else "lt_6h" if delta<21600 else "lt_24h" if delta<86400 else "older"
-          
-          import os, pathlib, shutil
+          cd "$work"
+          curl -fsS --max-time 22 "https://raw.githubusercontent.com/joilsonmarinho43-ux/financeiro-funecob-com-br/57b45c7b5f37a1a8ace6cc64167128c610a4ab2e/src/lib/messageImage.ts" -o input.ts
+          test "$(git hash-object input.ts)" = "6658c709274f53eb58adb7b66ef9874533cfcc64"
+          node --experimental-strip-types --input-type=module -e 'import {stripTypeScriptTypes} from "node:module";import {readFileSync} from "node:fs";process.stdout.write(stripTypeScriptTypes(readFileSync("input.ts","utf8")).replaceAll("export ",""))' > code.js
+          chromedriver --port=9515 > driver.log 2>&1 &
+          driver=$!
+          trap 'kill "$driver" || true' EXIT
+          sleep 1
+          python3 - <<'PY'
+          import urllib.request as req, json
           from pathlib import Path
-          root=Path("/root/funecob")
-          os.chdir(root)
-          def run(*args,wait=20):
-              return sp.check_output(args,text=True,stderr=sp.DEVNULL,timeout=wait).strip()
-          def flag(key,cond):
-              emitted(key,"ok" if cond else "review")
-          def match(path,digest):
-              return Path(path).is_file() and run("git","hash-object",path)==digest
-          import json, tempfile, stat
-          def app(sql):return db('funecob-db',sql)
-          
-          def chk(k,q):
-              try:flag(k,app(q)=='t')
-              except sp.SubprocessError:emitted(k,'error')
-          def ensure(lab,rule):
-              if not rule:
-                  emitted(lab,'review')
-                  emitted('complete')
-                  raise SystemExit(0)
-              emitted(lab,'ok')
-          def stage(lab,fn):
-              try:return fn()
-              except Exception:
-                  ensure(lab,False)
-          def app(sql):return db('funecob-db',sql)
-          def git(*args):return run("git",*args,wait=50)
-          def compose(*args,wait=30):
-              return local(['compose','--env-file','.env','-p','funecob','-f','docker-compose.yml',*args],wait=wait)
-          def check_files():
-              return all(not Path(p).is_symlink() and Path(p).resolve().is_relative_to(root) and (match(p,d) if d else not Path(p).exists()) for p,d in previous.items())
-          
-          previous={"src/components/customer-panel/CustomerGeneralTab.tsx":"9abd4d7d9cecafa7a7b67dc4e08c16063120d778","src/components/customer-panel/CustomerSystemTab.tsx":"221ba35ee4116d0cb9d364c86bcad27625dbca85","src/integrations/supabase/types.ts":"b2d36c2bdbaef0922ec3acb213672075331ac9c2","src/pages/Clients.tsx":"cd8d59ddc31ef05a479291ea48d779584ba397ed","src/pages/Settings.tsx":"134e88213bb537c6cb72f41aa49ef8789ad9ff68","src/pages/WhatsApp.tsx":"57dde469e607388f81190617dcfa91dca1de9ed8","supabase/functions/_shared/organizationBranding_test.ts":"a7d69f3fe39d86b4e3c4a37e5a33c4ae556c5be4","src/lib/clientEdit.ts":"","src/lib/messageImage.ts":"","src/test/customerEditing.test.tsx":"","supabase/migrations/20261230120000_save_client_edit.sql":"","supabase/tests/save_client_edit.sql":""}
-          expected={"src/components/customer-panel/CustomerGeneralTab.tsx":"80f27bbce6717ffb6398255b010e3df4ad67ff3c","src/components/customer-panel/CustomerSystemTab.tsx":"adfc7d3f5832035ef2460a196e9ff4fd147389f4","src/integrations/supabase/types.ts":"60d0b55cd740e2c05e17220f128891d65753278b","src/pages/Clients.tsx":"03950c278202a525b722fcbd83d98c842866908a","src/pages/Settings.tsx":"2eaf1ed473a4d552552191ffde77419db85326c6","src/pages/WhatsApp.tsx":"5814febaca211b3607ad07226e7a07576b7e3b46","supabase/functions/_shared/organizationBranding_test.ts":"a688aa99035c43e30e324576079b9685a5eee63a","src/lib/clientEdit.ts":"ef36a9f4753e823232a17dfa374ed1f41b84b0ad","src/lib/messageImage.ts":"6658c709274f53eb58adb7b66ef9874533cfcc64","src/test/customerEditing.test.tsx":"20ebcffafc605e1e0cfbf945208684ada6923bb4","supabase/migrations/20261230120000_save_client_edit.sql":"6c7dbe8318521632a840aaf506721cd1b39c0533","supabase/tests/save_client_edit.sql":"e624bdd970258e25746f58094fe27cce32eb9a26"}
-          commit="8d995f912eacb8a98bd02f9012064274bec922de"
-          branch="fix/client-save-whatsapp-image-20261230"
-          candidate="funecob/web:validated-03950c22eaf1ed"
-          ensure('before',check_files())
-          image_before=local(['inspect','--format','{{.Image}}','funecob-web'])
-          ensure('tag',image_before==local(['image','inspect','--format','{{.Id}}','funecob/web:validated-57dde469e607'])==local(['image','inspect','--format','{{.Id}}','funecob/web:latest']))
-          stage('origin',lambda:git('fetch','--no-tags','--no-recurse-submodules','origin','refs/heads/'+branch))
-          ensure('version',git('rev-parse','FETCH_HEAD')==commit and git('rev-parse',commit+'^{tree}')=='dd04015c264651ac12eb9c5ced7e2eebef1f96c6')
-          ensure('files',all(git('rev-parse',commit+':'+p)==h for p,h in expected.items()))
-          def preview():
-              return local(["run","--network","none","--rm","--entrypoint","sh",candidate,"-c","set -e; cd /usr/share/nginx/html; test -s index.html; for word in save_client_edit message_image_url imagem-whatsapp delivery_status; do grep -rl $word assets | head -1 | grep -q .; done; echo ok"],wait=20)=="ok"
-          def build():
-              service=json.loads(compose("config","--format","json"))["services"]["funecob-web"]
-              args=service["build"]["args"]
-              if not args.get("VITE_SUPABASE_URL") or not args.get("VITE_SUPABASE_PUBLISHABLE_KEY") or service["image"]!="funecob/web:latest":raise ValueError()
-              keys=['VITE_SUPABASE_URL','VITE_SUPABASE_PUBLISHABLE_KEY','VITE_SUPABASE_PROJECT_ID','VITE_PORTAL_BASE_URL']
-              build_env={**os.environ,**{k:str(args.get(k) or '') for k in keys}}
-              with tempfile.TemporaryDirectory(prefix="fc-ui-") as tmp:
-                  paths=['src','public','Dockerfile','.dockerignore','package.json','bun.lock','index.html','nginx.conf','postcss.config.js','tailwind.config.ts','components.json','tsconfig.json','tsconfig.app.json','tsconfig.node.json','vite.config.ts','supabase/functions/_shared']
-                  diff=set(git('diff','--name-only',commit,'--','src','public','Dockerfile','index.html','nginx.conf','package.json','bun.lock').splitlines())
-                  ensure('source_scope', not (diff-set(expected)-{'src/test/whatsappSession.test.ts','src/test/whatsappReceipts.test.ts'}))
-                  src=sp.check_output(['git','archive','--format=tar',commit,'--',*paths],timeout=25,stderr=sp.DEVNULL)
-                  sp.run(['tar','-xf','-','--no-same-owner','-C',tmp],input=src,check=True,timeout=20,stderr=sp.DEVNULL)
-                  command=['docker','build','--tag',candidate]
-                  for k in keys:command.extend(['--build-arg',k])
-                  result=sp.run(command+['.'],cwd=tmp,stdout=sp.PIPE,stderr=sp.STDOUT,env=build_env,timeout=420)
-                  if result.returncode:
-                      log=result.stdout.decode('utf8','ignore').lower()
-                      for lab,term in [('deps','bun install --frozen-lockfile" did not'),('asset_build','bun run build" did not'),('missing','could not resolve'),('space','no space left'),('service','failed to authorize'),('timeout','timeout'),('compile','error during build'),('dns','lookup ')]:
-                          if term in log:flag(lab,False)
-                      for lab,term in [('shared_missing','_shared/'),('package_missing','failed to resolve import'),('relative_missing','could not resolve "..'),('media_missing','.png"'),('permission','permission denied')]:
-                          if any('resolve' in line and term in line for line in log.splitlines()):flag(lab,False)
-                      raise RuntimeError()
-              return local(['image','inspect','--format','{{.Id}}',candidate])
-          
-          image=stage('build',build)
-          ensure('built',image.startswith('sha256:'))
-          ensure('preview',stage('preview',preview))
-          emitted('complete')
-          PYTHON
-          ); then
-            echo "CHECK connection_or_diagnostic_failed"
-            exit 1
-          fi
-          # A second allow-list on the runner prevents accidental output from remote login scripts.
-          python3 -I -B -c '
-          import sys
-          allowed=set("ok complete review error before tag origin version files build built preview source_scope deps asset_build missing space service timeout compile dns shared_missing package_missing relative_missing media_missing permission".split())
-          complete=False
-          for line in sys.stdin:
-              parts=line.split()
-              if 1<len(parts)<=14 and parts[0]=="CHECK" and set(parts[1:])<=allowed:
-                  print(*parts)
-                  complete |= parts==["CHECK","complete"]
-          if not complete:
-              sys.exit(1)
-          ' <<< "$summary"
+          def command(path,body):
+              request=req.Request("http://localhost:9515/session"+path,json.dumps(body).encode(),headers={"Content-Type":"application/json"})
+              with req.urlopen(request,timeout=50) as resp:return json.load(resp)['value']
+          s=command("",{"capabilities":{"alwaysMatch":{"browserName":"chrome","goog:chromeOptions":{"args":["--headless=new","--disable-gpu","--disable-background-networking","--window-size=360,690"]}}}})
+          script=Path("code.js").read_text()+'\n'+"""
+          const done=arguments[arguments.length-1];
+          (async()=>{
+                const c=document.createElement('canvas');
+                const rows=[];
+                const ctx=c.getContext('2d');
+                for(const [w,h,type] of [[2800,1800,'image/jpeg'],[2050,3050,'image/png'],[720,700,'image/webp'],[100,100,'image/png']]){
+                  c.height=h; c.width=w;
+                  const d=ctx.createImageData(w,h);
+                  for(let i=0; i<d.data.length; i+=4) {
+                    d.data[i]=Math.random()*256;d.data[i+1]=Math.random()*256;d.data[i+2]=Math.random()*256;d.data[i+3]=255;
+                  }
+                  ctx.putImageData(d,0,0);
+                  const blob=await new Promise(done=>c.toBlob(done,type,.96));
+                  const output=await prepareMessagePhoto(new File([blob],'test.'+type.split('/')[1],{type}));
+                  const decoded=await createImageBitmap(output);
+                  rows.push({type,from:blob.size,to:output.size,mime:output.type,width:decoded.width,height:decoded.height,aspect:Math.abs(decoded.width/decoded.height-w/h)<.002});
+                  decoded.close();
+                }
+                let reject=false;
+                try { await prepareMessagePhoto(new File(['corrupt'],'test.jpg',{type:'image/jpeg'})); } catch(e){reject=true}
+                return {rows,reject}
+              })().then(done).catch(()=>done(null))
+          """
+          result=command("/"+s['sessionId']+"/execute/async",{"script":script,"args":[]})
+          assert result and result["reject"] and len(result["rows"])==4
+          for row in result["rows"]:
+              assert row["aspect"] and row["to"] <= 2097152 and row["mime"] in ('image/png','image/jpeg') and max(row["width"],row["height"]) <= 1800
+          print("CHECK mobile_jpg ok")
+          print("CHECK mobile_png ok")
+          print("CHECK mobile_webp ok")
+          print("CHECK corrupted_rejected ok")
+          print("CHECK large_resized ok")
+          print("CHECK complete")
+          PY

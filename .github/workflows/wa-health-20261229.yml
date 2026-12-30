@@ -1,0 +1,117 @@
+name: FuneCob service health
+on:
+  push:
+    branches: ["ops/wa-health-20261229"]
+    paths: [".github/workflows/wa-health-20261229.yml"]
+permissions: {}
+jobs:
+  connection-health:
+    if: github.repository == 'joilsonmarinho43-ux/smart-play-insight' && github.actor == github.repository_owner && github.run_attempt == 1 && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check deployment baseline and service health
+        shell: bash
+        env:
+          VPS_HOST: ${{ secrets.NEXUS_VPS_HOST }}
+          VPS_USER: ${{ secrets.NEXUS_VPS_USER }}
+          VPS_PORT: ${{ secrets.NEXUS_VPS_PORT }}
+          VPS_SSH_KEY: ${{ secrets.NEXUS_VPS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          set +x
+          if [[ -z "$VPS_HOST" || -z "$VPS_USER" || -z "$VPS_SSH_KEY" ]]; then
+            echo "CHECK connection_not_configured"
+            exit 1
+          fi
+          [[ "$VPS_HOST" =~ ^[a-zA-Z0-9:][a-zA-Z0-9.:-]*$ && "$VPS_USER" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ && "${VPS_PORT:-22}" =~ ^[0-9]{1,5}$ ]] || exit 2
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -f "$work/key" "$work/known_hosts" "$work/known_hosts.old"; rmdir "$work" || true' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" > "$work/key"
+          unset VPS_SSH_KEY
+          if ! summary=$(timeout 165 ssh -T -i "$work/key" -p "${VPS_PORT:-22}" -l "$VPS_USER" \
+              -o ConnectTimeout=12 -o ConnectionAttempts=1 -o IdentitiesOnly=yes -o BatchMode=yes \
+              -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$work/known_hosts" \
+              -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no -o LogLevel=ERROR \
+              "$VPS_HOST" 'python3 -I -B -' 2>/dev/null <<'PYTHON'
+          import subprocess as sp
+          import re, datetime as dt, time
+          def local(args,data=None,wait=12):
+              return sp.check_output(["docker",*args],input=data,timeout=wait,stderr=sp.DEVNULL,text=True).strip()
+          def db(service,sql):
+              stmt="BEGIN READ ONLY; SET LOCAL statement_timeout='2500ms'; SET LOCAL lock_timeout='500ms'; "+sql+"; ROLLBACK;"
+              cli='exec psql -X -w -qAt -v ON_ERROR_STOP=1 -U "$'+'{POSTGRES_USER:-postgres}" -d "$'+'{POSTGRES_DB:-postgres}"'
+              return local(["exec","-i","-u","postgres",service,"sh","-c",cli],stmt)
+          def emitted(category,*parts):
+              print("CHECK",category,*parts)
+          def age(ts):
+              delta=time.time()-float(ts)
+              return "lt_1h" if delta<3600 else "lt_6h" if delta<21600 else "lt_24h" if delta<86400 else "older"
+
+          import os, pathlib, shutil
+          from pathlib import Path
+          root=Path("/root/funecob")
+          os.chdir(root)
+          def run(*args,wait=20):
+              return sp.check_output(args,text=True,stderr=sp.DEVNULL,timeout=wait).strip()
+          def flag(key,cond):
+              emitted(key,"ok" if cond else "review")
+          def match(path,digest):
+              return Path(path).is_file() and run("git","hash-object",path)==digest
+          files={"mgr":["supabase/functions/whatsapp-manager/index.ts","e0134ef563ee46e2584c1b16ea481f3115be4720"],"panel_src":["src/pages/WhatsApp.tsx","36b0bbe758f154c25792833dec8ff3f3a4119c93"],"sender":["supabase/functions/whatsapp-sender/index.ts","b4e28b349f982c5ce370219ae02d499cc23cc72e"],"webhook":["supabase/functions/whatsapp-webhook/index.ts","32d8ce7c09eaddfa8d0600434c14c6ad357ebf38"],"entry":["supabase/functions/main/index.ts","de79d824b01b01eddd203395837d3b973841d91b"],"schedule":["deploy/cron/funecob-cron.sh","948c140b9e77d67791af4aea740571ad99d89d40"],"health":["deploy/healthcheck.sh","22d84793331ff0affc5411efa11539c7ccb637ee"],"config":["docker-compose.yml","236c16686d0bcf130c79a28d15490a813c08fc33"],"manual":["supabase/functions/baixa-manual/index.ts","7ae368f8c728e91156b0b3e1e59ea9c0fb4680f7"],"shared":["supabase/functions/_shared/evolutionSend.ts","34a983488f29f6f0b01862bf7cc9b5efccd87808"],"dbcheck":["deploy/lib.sh","ed3226888f78cdc6f8ff82fc3d8bb1e07caa0969"],"webbuild":["Dockerfile","246b2a365590cba9a678d0666c716c5ce74cc282"]}
+          for key,(path,digest) in files.items():
+              flag(key,match(path,digest))
+          flag("main_base",run("git","rev-parse","HEAD")=="3103cbbe3f266ca7964b2add06748d0640456517")
+          flag("main_branch",run("git","branch","--show-current")=="main")
+          flag("clean",not run("git","status","--porcelain","--untracked-files=no"))
+          flag("space",shutil.disk_usage(root).free>1800*1024*1024)
+          flag("compose",bool(run("docker","compose","version")))
+          flag("edge_mount",str(root/"supabase/functions") in local(["inspect","--format",'{{range .Mounts}}{{.Source}} {{end}}',"funecob-edge-functions"]))
+          services="db auth rest realtime storage kong web cron edge-functions".split()
+          for s in services:
+              try:
+                  ok=local(["inspect","--format","{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}","funecob-"+s]).split()
+                  flag(s.replace("-","_"),ok[0]=="running" and ok[1] in ("none","healthy"))
+              except sp.SubprocessError:flag(s.replace("-","_"),False)
+          def recent(s):
+              p=sp.run(["docker","logs","--since","30m","--tail","1200","funecob-"+s],stdout=sp.PIPE,stderr=sp.STDOUT,timeout=15)
+              return p.stdout.decode('utf-8','ignore').lower()
+          log=recent("cron")
+          for fn,lab in [('whatsapp-sender','queue_tick'),('pix-ocr-retry','pix_tick')]:
+              calls=re.findall(re.escape(fn)+r" -> http (\d+)",log)
+              flag(lab,len(calls)>0 and all(c.startswith("2") for c in calls[-3:]))
+          edge=recent("edge-functions")
+          for term,key in [("worker error","workers"),("worker has been cancelled","canceled"),("wall clock","timeouts"),("failed to send","delivery"),("unhandled","unhandled")]:
+              flag(key,term not in edge)
+          for endpoint,key in [("https://financeiro.funecob.com.br/healthz","site"),("https://api.funecob.com.br/auth/v1/health","api")]:
+              try:flag(key,run("curl","-s","--max-time","8","-o","/dev/null","-w","%{http_code}",endpoint)=="200")
+              except sp.SubprocessError:flag(key,False)
+          if match('deploy/lib.sh','ed3226888f78cdc6f8ff82fc3d8bb1e07caa0969') and match('deploy/healthcheck.sh','22d84793331ff0affc5411efa11539c7ccb637ee'):
+              try:
+                  test=sp.run(['bash','deploy/healthcheck.sh'],stdout=sp.PIPE,stderr=sp.STDOUT,timeout=100)
+                  flag("healthcheck",test.returncode==0)
+                  for line in test.stdout.decode('utf8','ignore').splitlines():
+                      if '[ERRO]' in line:
+                          key=next((k for s,k in [('Evolution a partir','ev_network'),('Evolution API','ev_host'),('Realtime','rt'),('realtime/v1','ws'),('DNS','dns'),('HTTPS','tls'),('Edge','edge_functions'),('conectado a rede','network'),('Kong','gateway'),('Graph','graphql'),('REST','rest'),('Storage','storage')] if s in line),'other')
+                          flag(key,False)
+              except sp.TimeoutExpired:flag('healthcheck',False)
+          emitted("complete")
+          PYTHON
+          ); then
+            echo "CHECK connection_or_diagnostic_failed"
+            exit 1
+          fi
+          # A second allow-list on the runner prevents accidental output from remote login scripts.
+          python3 -I -B -c '
+          import sys
+          allowed=set("ok review mgr panel_src sender webhook entry schedule health config manual shared dbcheck webbuild main_base main_branch space clean compose edge_mount db auth rest realtime storage kong web cron edge_functions queue_tick pix_tick workers canceled timeouts delivery unhandled site api ev_network ev_host rt ws dns tls network gateway graphql other healthcheck connected disconnected pairing panel live unavailable api_error unknown manager original different empty_qr qr_call probe_connected probe_other observed lt_1h lt_6h lt_12h lt_24h lt_48h older before_start after_start saved last_disconnect removed replaced timeout conflict unspecified no_reason_recorded no_session ambiguous metadata_unavailable connecting close host_up evolution_up app_up near_boot separate_start new_container existing_container same_window first_closed lookup_failed credential_error session_conflict link_failed first_setup redis_error limit_reached signed_in near_start later service running exited restarting paused created dead unknown prior_restart out_of_memory started_within_48h up_over_48h service_not_found no_matching_events logs_unavailable complete closed reconnecting retries_exhausted session_replaced logged_out logout_event session_removed restart_event bad_session network_error store_error db_disconnected new_qr open one multiple order reason_401 reason_403 reason_408 reason_411 reason_428 reason_440 reason_500 reason_503 reason_515 reason_516".split())
+          complete=False
+          for line in sys.stdin:
+              parts=line.split()
+              if 1<len(parts)<=14 and parts[0]=="CHECK" and set(parts[1:])<=allowed:
+                  print(*parts)
+                  complete |= parts==["CHECK","complete"]
+          if not complete:
+              sys.exit(1)
+          ' <<< "$summary"

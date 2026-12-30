@@ -8,9 +8,9 @@ jobs:
   connection-health:
     if: github.repository == 'joilsonmarinho43-ux/smart-play-insight' && github.actor == github.repository_owner && github.run_attempt == 1 && !github.event.deleted
     runs-on: ubuntu-latest
-    timeout-minutes: 11
+    timeout-minutes: 9
     steps:
-      - name: Build isolated FuneCob web image without changing running services
+      - name: Install verified session and queue fixes with protected rollback
         shell: bash
         env:
           VPS_HOST: ${{ secrets.NEXUS_VPS_HOST }}
@@ -30,7 +30,7 @@ jobs:
           trap 'rm -f "$work/key" "$work/known_hosts" "$work/known_hosts.old"; rmdir "$work" || true' EXIT
           printf '%s\n' "$VPS_SSH_KEY" > "$work/key"
           unset VPS_SSH_KEY
-          if ! summary=$(timeout 515 ssh -T -i "$work/key" -p "${VPS_PORT:-22}" -l "$VPS_USER" \
+          if ! summary=$(timeout 410 ssh -T -i "$work/key" -p "${VPS_PORT:-22}" -l "$VPS_USER" \
               -o ConnectTimeout=12 -o ConnectionAttempts=1 -o IdentitiesOnly=yes -o BatchMode=yes \
               -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$work/known_hosts" \
               -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no -o LogLevel=ERROR \
@@ -112,10 +112,10 @@ jobs:
           target=cfg.get("instance") or cfg.get('fallback') or env.get("EVOLUTION_API_URL")
 
           previous={"supabase/functions/whatsapp-manager/index.ts":"e0134ef563ee46e2584c1b16ea481f3115be4720","src/pages/WhatsApp.tsx":"36b0bbe758f154c25792833dec8ff3f3a4119c93","supabase/functions/whatsapp-sender/index.ts":"b4e28b349f982c5ce370219ae02d499cc23cc72e","supabase/functions/_shared/whatsappSession.ts":"","deploy/healthcheck.sh":"22d84793331ff0affc5411efa11539c7ccb637ee","src/integrations/supabase/types.ts":"796354a3f5718d18339c20d24fbaafb9a905981f","supabase/migrations/20261230010000_whatsapp_recovery.sql":"","supabase/functions/_shared/evolutionSend.ts":"34a983488f29f6f0b01862bf7cc9b5efccd87808","src/test/whatsappSession.test.ts":""}
-          expected={"supabase/functions/whatsapp-manager/index.ts":"d5f551a2fee53ee920b15c8b3ef1caa7de87a44b","src/pages/WhatsApp.tsx":"3af1413cc804ad1f66b76f1aa6a4e41de75e72c9","supabase/functions/whatsapp-sender/index.ts":"f633ae8bf9a352ce35e0afca3be4485ad3cf4fc4","supabase/functions/_shared/whatsappSession.ts":"00b16ec5703be51d63e795784dfb66a3e54c9a28","deploy/healthcheck.sh":"23bc2db9eeb8a3299be2eb98b1efc5736dafca98","src/integrations/supabase/types.ts":"b2d36c2bdbaef0922ec3acb213672075331ac9c2","supabase/migrations/20261230010000_whatsapp_recovery.sql":"e570f3a220913d728cf20f4bb83bd1d5dd7834be","supabase/functions/_shared/evolutionSend.ts":"2f58451a83ec5a55c1b386f384e8b3fffb249882","src/test/whatsappSession.test.ts":"2daea72f0d13ce96354e6f84f6d1623f12f45757"}
-          commit="efd0539db5e10755862d455f4a07f6b6b4e5f686"
+          expected={"supabase/functions/whatsapp-manager/index.ts":"d5f551a2fee53ee920b15c8b3ef1caa7de87a44b","src/pages/WhatsApp.tsx":"3af1413cc804ad1f66b76f1aa6a4e41de75e72c9","supabase/functions/whatsapp-sender/index.ts":"f633ae8bf9a352ce35e0afca3be4485ad3cf4fc4","supabase/functions/_shared/whatsappSession.ts":"00b16ec5703be51d63e795784dfb66a3e54c9a28","deploy/healthcheck.sh":"23bc2db9eeb8a3299be2eb98b1efc5736dafca98","src/integrations/supabase/types.ts":"b2d36c2bdbaef0922ec3acb213672075331ac9c2","supabase/migrations/20261230010000_whatsapp_recovery.sql":"e570f3a220913d728cf20f4bb83bd1d5dd7834be","supabase/functions/_shared/evolutionSend.ts":"2f58451a83ec5a55c1b386f384e8b3fffb249882","src/test/whatsappSession.test.ts":"13241737fe231fa0390ca1a8608a6fb66827e8b1"}
+          commit="81d59584736925405ef7c5299a139571409a9d1c"
           basis="3103cbbe3f266ca7964b2add06748d0640456517"
-          branch="fix/whatsapp-session-queue-20261230"
+          branch="main"
           candidate="funecob/web:validated-3af1413cc804"
 
           import tempfile, stat
@@ -155,36 +155,138 @@ jobs:
           ensure("ignore",match(".dockerignore","f0dff945701cd25e6070c673ff6d879a5b853de9"))
           ensure("new_fields",app("select count(*) from information_schema.columns where table_schema='public' and ((table_name='whatsapp_instances' and column_name in ('recovery_after','recovery_attempts','send_after')) or (table_name='whatsapp_queue' and column_name in ('dispatch_started_at','claimed_at')))")=="0")
 
-          def build():
-              service=json.loads(compose("config","--format","json"))["services"]["funecob-web"]
-              args=service["build"]["args"]
-              if not args.get("VITE_SUPABASE_URL") or not args.get("VITE_SUPABASE_PUBLISHABLE_KEY") or service["image"]!="funecob/web:latest":raise ValueError()
-              keys=['VITE_SUPABASE_URL','VITE_SUPABASE_PUBLISHABLE_KEY','VITE_SUPABASE_PROJECT_ID','VITE_PORTAL_BASE_URL']
-              build_env={**os.environ,**{k:str(args.get(k) or '') for k in keys}}
-              with tempfile.TemporaryDirectory(prefix="fc-ui-") as tmp:
-                  paths=['src','public','Dockerfile','.dockerignore','package.json','bun.lock','index.html','nginx.conf','postcss.config.js','tailwind.config.ts','components.json','tsconfig.json','tsconfig.app.json','tsconfig.node.json','vite.config.ts']
-                  if git('status','--porcelain','--',*paths):raise RuntimeError()
-                  src=sp.check_output(['git','archive','--format=tar','HEAD','--',*paths],timeout=25,stderr=sp.DEVNULL)
-                  sp.run(['tar','-xf','-','--no-same-owner','-C',tmp],input=src,check=True,timeout=20,stderr=sp.DEVNULL)
-                  for p in expected:
-                      if not p.startswith('src/'):continue
-                      dest=Path(tmp)/p
-                      if dest.is_symlink() or not dest.resolve().is_relative_to(Path(tmp)):raise ValueError()
-                      dest.parent.mkdir(parents=True,exist_ok=True)
-                      dest.write_bytes(sp.check_output(['git','show',commit+':'+p],timeout=12,stderr=sp.DEVNULL))
-                  command=['docker','build','--tag',candidate]
-                  for k in keys:command.extend(['--build-arg',k])
-                  result=sp.run(command+['.'],cwd=tmp,stdout=sp.PIPE,stderr=sp.STDOUT,env=build_env,timeout=360)
-                  if result.returncode:
-                      log=result.stdout.decode('utf8','ignore').lower()
-                      for lab,term in [('deps','bun install --frozen-lockfile" did not'),('asset_build','bun run build" did not'),('missing','could not resolve'),('space','no space left'),('service','failed to authorize'),('timeout','timeout'),('compile','error during build'),('dns','lookup ')]:
-                          if term in log:flag(lab,False)
-                      raise RuntimeError()
-              return local(['image','inspect','--format','{{.Id}}',candidate])
-          image=stage('build',build)
-          ensure("built",image.startswith("sha256:"))
-          ensure("preview",local(["run","--network","none","--rm","--entrypoint","sh",candidate,"-c","test -s /usr/share/nginx/html/index.html && grep -rl 'Tentar reconectar' /usr/share/nginx/html/assets | head -1 | grep -q . && echo ok || echo review"],wait=20)=="ok")
-          emitted("complete")
+          # Use the reviewed files only. The current checkout contains local overrides.
+          import fcntl
+          lockfp=open("/run/lock/funecob-release.lock","a")
+          fcntl.flock(lockfp,fcntl.LOCK_EX|fcntl.LOCK_NB)
+          tag_before='funecob/web:before-'+commit[:12]
+          image_before=local(['inspect','--format','{{.Image}}','funecob-web'])
+          image_new=candidate
+          ensure("image_ready",image_before==local(['image','inspect','--format','{{.Id}}','funecob/web:latest']))
+          ensure("idle",app("select count(*) from whatsapp_queue where status='sending'")=="0")
+          ensure('managed',cfg['org'] and not cfg['others'] and cfg['state'] in ('connected','disconnected') and app("select count(*) from whatsapp_instances where name='"+name+"' and collector_id is null")=="1")
+          ensure("registered",db(stores[0],"""SELECT EXISTS(SELECT 1 FROM public."Session" s WHERE s."sessionId"=i.id) AS has_session, coalesce(i."ownerJid",'') <> '' FROM public."Instance" i WHERE i.name='"""+name+"'")=="t|t")
+          ensure('upstream',state=='open' and live in ('open','close'))
+          overrides=['supabase/functions/whatsapp-webhook/index.ts','supabase/functions/baixa-manual/index.ts','docker-compose.yml']
+          before_hashes={p:git("hash-object",p) for p in overrides}
+          snapshot=Path(tempfile.mkdtemp(prefix="funecob-before-"+commit[:12]+"-",dir="/root"))
+          snapshot.chmod(0o700)
+          for path,old in previous.items():
+              if not old:continue
+              saved=snapshot/path
+              saved.parent.mkdir(parents=True,exist_ok=True)
+              shutil.copy2(path,saved)
+              ensure('backup_file',git('hash-object',str(saved))==old)
+          local(["image","tag",image_before,tag_before])
+          (snapshot/"release.json").write_text(json.dumps({"source":previous,"new":expected,"commit":commit,"web_before":image_before,"web_candidate":image_new}))
+          ensure("backup",local(["image","inspect","--format","{{.Id}}",tag_before])==image_before)
+          data={p:sp.check_output(['git','show',commit+':'+p],timeout=12,stderr=sp.DEVNULL) for p in expected}
+          migration=next(p for p in expected if p.startswith('supabase/migrations/'))
+          def write_db(sql):
+              cli='exec psql -X -w -qAt -v ON_ERROR_STOP=1 -U "$'+'{POSTGRES_USER:-postgres}" -d "$'+'{POSTGRES_DB:-postgres}"'
+              return local(["exec","-i","-u","postgres","funecob-db","sh","-c",cli],
+                  "BEGIN; SET LOCAL statement_timeout='5s'; SET LOCAL lock_timeout='1500ms';\n"+sql+"\nCOMMIT;")
+          def put_bytes(p,blob,mode):
+              target=Path(p)
+              with tempfile.NamedTemporaryFile(dir=target.parent,delete=False) as fp:
+                  fp.write(blob)
+                  os.fchmod(fp.fileno(),mode)
+                  fp.flush()
+                  os.fsync(fp.fileno())
+              os.replace(fp.name,target)
+          def assert_ok(ok):
+              if not ok: raise RuntimeError()
+          def web_ok():
+              for _ in range(17):
+                  try:
+                      if run("curl","-sS","--max-time","5","-o","/dev/null","-w","%{http_code}","https://financeiro.funecob.com.br/healthz")=="200" and local(['inspect','--format','{{.State.Health.Status}}','funecob-web'])=='healthy':
+                          return True
+                  except sp.SubprocessError:pass
+                  time.sleep(2)
+              return False
+          def switch(image_id):
+              local(['image','tag',image_id,'funecob/web:latest'])
+              compose('up','-d','--no-deps','--no-build','--pull','never','funecob-web',wait=70)
+              assert_ok(local(['inspect','--format','{{.Image}}','funecob-web'])==image_id)
+              assert_ok(web_ok())
+          def check_only():
+              command="""curl -fsS --max-time 38 -H "Authorization: Bearer $SERVICE_ROLE_KEY" -H "apikey: $SERVICE_ROLE_KEY" -H 'Content-Type: application/json' -X POST -d '{}' 'http://funecob-kong:8000/functions/v1/whatsapp-sender?sessions_only=1'"""
+              for _ in range(4):
+                  try:
+                      row=json.loads(local(['exec','funecob-cron','sh','-c',command],wait=43))
+                      if row.get('sessions_only') and row.get('success'):return row
+                  except (ValueError,sp.SubprocessError):pass
+                  time.sleep(3)
+              raise RuntimeError()
+          def endpoint_ok():
+              code=local(['exec','funecob-cron','curl','--max-time','12','-s','-w','%{http_code}','-o','/dev/null','http://funecob-kong:8000/functions/v1/whatsapp-manager'])
+              return code=='401'
+          applied=[]
+          switched=False
+          reloaded=False
+          phase='migration'
+          try:
+              assert_ok(check_files())
+              write_db(data[migration].decode()+"\nINSERT INTO public.schema_migrations(version) VALUES ('"+Path(migration).name+"') ON CONFLICT DO NOTHING;")
+              flag("migration",True)
+              phase='files'
+              for path in sorted(expected,key=lambda p:(p.startswith('supabase/functions/whatsapp-'),p)):
+                  old=previous[path]
+                  assert_ok(match(path,old) if old else not Path(path).exists())
+                  mode=stat.S_IMODE(Path(path).stat().st_mode) if old else 0o644
+                  put_bytes(path,data[path],mode)
+                  applied.append(path)
+                  assert_ok(match(path,expected[path]))
+              flag('files',True)
+              phase='reload'
+              assert_ok(app("select count(*) from whatsapp_queue where status='sending'")=="0")
+              reloaded=True
+              local(['restart','--time','20','funecob-edge-functions'],wait=50)
+              time.sleep(5)
+              assert_ok(local(['exec','funecob-edge-functions','sh','-c',"grep -q sessions_only /home/deno/functions/whatsapp-sender/index.ts && echo ok"])=='ok')
+              phase='probe'
+              diagnostic=check_only()
+              flag("probe",True)
+              phase="manager"
+              assert_ok(endpoint_ok())
+              flag("manager",True)
+              phase='preserved'
+              assert_ok(all(match(p,old) for p,old in before_hashes.items()))
+              flag("preserved",True)
+              flag("published",True)
+          except Exception:
+              flag(phase,False)
+              try:
+                  for path in reversed(applied):
+                      if not match(path,expected[path]):raise RuntimeError()
+                      if previous[path]:
+                          old=snapshot/path
+                          put_bytes(path,old.read_bytes(),stat.S_IMODE(old.stat().st_mode))
+                      else:
+                          Path(path).unlink()
+                  if reloaded:local(['restart','--time','20','funecob-edge-functions'],wait=50)
+                  if switched:switch(image_before)
+                  flag('rollback',check_files())
+              except Exception:flag('rollback',False)
+              emitted("complete")
+              raise SystemExit(0)
+
+          # Enable the bounded recovery only for the previously linked main session.
+          try:
+              if cfg['state']=='disconnected' and cfg['org'] and not cfg['others'] and state=='open' and app("select count(*) from whatsapp_instances where name='"+name+"' and status='disconnected'")=='1':
+                  row=write_db("""UPDATE public.whatsapp_instances i SET recovery_after=now(),recovery_attempts=0
+                      WHERE name='"""+name+"""' AND collector_id IS NULL AND organization_id IS NOT NULL
+                      AND status='disconnected' AND recovery_after IS NULL
+                      AND NOT EXISTS (SELECT 1 FROM public.whatsapp_instances s WHERE s.id<>i.id AND s.organization_id=i.organization_id AND s.collector_id IS NULL AND s.status='connected') RETURNING 'ok';""")
+                  flag('updates_enabled',row=='ok')
+              refreshed=check_only()
+              flag("automatic",bool(refreshed.get("ready")))
+              flag("panel_open",app("select count(*) from whatsapp_instances where name='"+name+"' and status='connected'")=='1')
+              actual=local(["exec","-i",api,"node","-e",probe],name)
+              if actual in ('open','connecting','close','unavailable'):emitted("after",actual)
+              flag("route_verified",actual=='open' and refreshed.get("ready")==1)
+          except Exception:flag('automatic',False)
+          emitted('complete')
           PYTHON
           ); then
             echo "CHECK connection_or_diagnostic_failed"
@@ -193,7 +295,7 @@ jobs:
           # A second allow-list on the runner prevents accidental output from remote login scripts.
           python3 -I -B -c '
           import sys
-          allowed=set("ok review no_uncertain no_recent_failure no_backlog recent_success tenant_scope recently_updated reboot last_stable active_config has_migration cancel early fatal edge_run callback_seen callback_failed time_budget post_rejected payload no_timeouts waiting no_submit old_sending eligible booking few_due compile wall_error hook_error capacity rejected memory authorized unsigned status_400 status_401 status_403 status_500 status_502 status_503 status_504 status_546 clean_app new_fields fallback waiting_only unique_queue distinct_outgoing images grouped delivery_events two_events clock_day local_build version objects frontend build built preview deps asset_build missing source_base src_pending diff_is_mode safe_builder known_ui mgr panel_src sender webhook entry schedule health config manual shared dbcheck webbuild main_base main_branch space clean compose edge_mount db auth rest realtime storage kong web cron edge_functions queue_tick pix_tick workers canceled timeouts delivery unhandled site api ev_network ev_host rt ws dns tls network gateway graphql other healthcheck registered after requires_pairing connect_once pending env global instance loopback bridge https absent same gateway public_api keys_aligned effective_route columns queue_timestamp assets server_git no_stuck app_target conn_main other provider_message_id delivery_status client_id updated_at failed_at sent_at scheduled_for none_active no_duplicate endpoint link callback event_type compose_web image_tag api_dns api_https active_session sync panel_open hook_record hook_set hook_present hook_registered hook_events hook_signed hook_internal hook_external secret_ready internal_kong container_match status_age seen_main ignore fetch_origin space_build project_config front_clean source_ready connected disconnected pairing panel live unavailable api_error unknown manager original different empty_qr qr_call probe_connected probe_other observed lt_1h lt_6h lt_12h lt_24h lt_48h older before_start after_start saved last_disconnect removed replaced timeout conflict unspecified no_reason_recorded no_session ambiguous metadata_unavailable connecting close host_up evolution_up app_up near_boot separate_start new_container existing_container same_window first_closed lookup_failed credential_error session_conflict link_failed first_setup redis_error limit_reached signed_in near_start later service running exited restarting paused created dead unknown prior_restart out_of_memory started_within_48h up_over_48h service_not_found no_matching_events logs_unavailable complete closed reconnecting retries_exhausted session_replaced logged_out logout_event session_removed restart_event bad_session network_error store_error db_disconnected new_qr open one multiple order reason_401 reason_403 reason_408 reason_411 reason_428 reason_440 reason_500 reason_503 reason_515 reason_516".split())
+          allowed=set("ok review no_uncertain no_recent_failure no_backlog recent_success tenant_scope recently_updated reboot last_stable active_config has_migration cancel early fatal edge_run callback_seen callback_failed time_budget post_rejected payload no_timeouts waiting no_submit old_sending eligible booking few_due compile wall_error hook_error capacity rejected memory authorized unsigned status_400 status_401 status_403 status_500 status_502 status_503 status_504 status_546 clean_app new_fields fallback waiting_only unique_queue distinct_outgoing images grouped delivery_events two_events clock_day local_build version objects frontend build built preview deps asset_build missing source_base src_pending diff_is_mode safe_builder known_ui image_ready idle managed upstream backup_file backup migration files reload probe switch preserved published rollback automatic route_verified updates_enabled mgr panel_src sender webhook entry schedule health config manual shared dbcheck webbuild main_base main_branch space clean compose edge_mount db auth rest realtime storage kong web cron edge_functions queue_tick pix_tick workers canceled timeouts delivery unhandled site api ev_network ev_host rt ws dns tls network gateway graphql other healthcheck registered after requires_pairing connect_once pending env global instance loopback bridge https absent same gateway public_api keys_aligned effective_route columns queue_timestamp assets server_git no_stuck app_target conn_main other provider_message_id delivery_status client_id updated_at failed_at sent_at scheduled_for none_active no_duplicate endpoint link callback event_type compose_web image_tag api_dns api_https active_session sync panel_open hook_record hook_set hook_present hook_registered hook_events hook_signed hook_internal hook_external secret_ready internal_kong container_match status_age seen_main ignore fetch_origin space_build project_config front_clean source_ready connected disconnected pairing panel live unavailable api_error unknown manager original different empty_qr qr_call probe_connected probe_other observed lt_1h lt_6h lt_12h lt_24h lt_48h older before_start after_start saved last_disconnect removed replaced timeout conflict unspecified no_reason_recorded no_session ambiguous metadata_unavailable connecting close host_up evolution_up app_up near_boot separate_start new_container existing_container same_window first_closed lookup_failed credential_error session_conflict link_failed first_setup redis_error limit_reached signed_in near_start later service running exited restarting paused created dead unknown prior_restart out_of_memory started_within_48h up_over_48h service_not_found no_matching_events logs_unavailable complete closed reconnecting retries_exhausted session_replaced logged_out logout_event session_removed restart_event bad_session network_error store_error db_disconnected new_qr open one multiple order reason_401 reason_403 reason_408 reason_411 reason_428 reason_440 reason_500 reason_503 reason_515 reason_516".split())
           complete=False
           for line in sys.stdin:
               parts=line.split()

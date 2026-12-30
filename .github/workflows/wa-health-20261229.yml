@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
-      - name: Prepare isolated dashboard build with delivery receipts
+      - name: Validate combined source and stage receipt indicators
         shell: bash
         env:
           VPS_HOST: ${{ secrets.NEXUS_VPS_HOST }}
@@ -146,7 +146,7 @@ jobs:
           upgrade={"supabase/functions/whatsapp-webhook/index.ts":"fa1e1dd7f662f8035e9f27982633354a85d8fb4f","supabase/functions/_shared/deliveryStatus.ts":"7775c4a8fc3d8119851b4b8c2cbf92f184d74288","src/test/whatsappReceipts.test.ts":"e8d63b6699978bc1c855e5edeb49722882ee3049","src/pages/WhatsApp.tsx":"57dde469e607388f81190617dcfa91dca1de9ed8"}
           candidate="funecob/web:validated-57dde469e607"
           expected.update(upgrade)
-          commit="9e1253310b05a41d5a0f25658db0ffb92275d5f6"
+          commit="ad1239791d8e1656751fd1b5beca9a8291cb01c7"
           branch="fix/whatsapp-delivery-v2-20261230"
           stage("fetch_origin",lambda:git("fetch","--no-tags","--no-recurse-submodules","origin","refs/heads/"+branch))
           ensure("version",git("rev-parse","FETCH_HEAD")==commit)

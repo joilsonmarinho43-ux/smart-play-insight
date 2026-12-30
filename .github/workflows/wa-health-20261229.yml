@@ -8,9 +8,9 @@ jobs:
   connection-health:
     if: github.repository == 'joilsonmarinho43-ux/smart-play-insight' && github.actor == github.repository_owner && github.run_attempt == 1 && !github.event.deleted
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 5
     steps:
-      - name: Validate incoming events and build prerequisites
+      - name: Check provider routing and queue readiness
         shell: bash
         env:
           VPS_HOST: ${{ secrets.NEXUS_VPS_HOST }}
@@ -30,7 +30,7 @@ jobs:
           trap 'rm -f "$work/key" "$work/known_hosts" "$work/known_hosts.old"; rmdir "$work" || true' EXIT
           printf '%s\n' "$VPS_SSH_KEY" > "$work/key"
           unset VPS_SSH_KEY
-          if ! summary=$(timeout 120 ssh -T -i "$work/key" -p "${VPS_PORT:-22}" -l "$VPS_USER" \
+          if ! summary=$(timeout 125 ssh -T -i "$work/key" -p "${VPS_PORT:-22}" -l "$VPS_USER" \
               -o ConnectTimeout=12 -o ConnectionAttempts=1 -o IdentitiesOnly=yes -o BatchMode=yes \
               -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$work/known_hosts" \
               -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no -o LogLevel=ERROR \
@@ -116,24 +116,27 @@ jobs:
           flag('hook_record',len(hooks)==1)
           for row in hooks[:1]:
               for k in ('set','present','registered','events','signed'):flag('hook_'+k,row[k])
-          for lab,u in [('internal','http://funecob-kong:8000'),('external','https://'+env.get('API_DOMAIN',''))]:
-              if not re.fullmatch(r'https?://[a-zA-Z0-9.:-]+',u):continue
-              result=local(["exec","-i",api,"node","-e", """fetch(require('fs').readFileSync(0,'utf8')+'/auth/v1/health',{redirect:'error',signal:AbortSignal.timeout(6000)}).then(r=>console.log(r.ok?'ok':'review')).catch(()=>console.log('review'))"""],u)
-              flag('hook_'+lab,result=='ok')
-          flag('secret_ready',local(['exec','funecob-edge-functions','sh','-c','test -n "$EVOLUTION_WEBHOOK_SECRET" && echo ok || echo review'])=='ok')
-          flag('internal_kong',local(['exec','funecob-edge-functions','sh','-c','test "$SUPABASE_URL" = http://funecob-kong:8000 && echo ok || echo review'])=='ok')
-          flag('container_match',urllib.parse.urlparse(target).hostname==api)
-          flag('status_age',db('funecob-db',"select count(*) from information_schema.columns where table_schema='public' and table_name='whatsapp_instances' and column_name='updated_at'")=='1')
-          flag('seen_main',run('git','rev-parse','--is-inside-work-tree')=='true')
-          flag('ignore',match(".dockerignore","f0dff945701cd25e6070c673ff6d879a5b853de9"))
-          try:
-              current=run("git","ls-remote","--heads","origin","refs/heads/main",wait=20).split()[0]
-              flag('fetch_origin',current=='3103cbbe3f266ca7964b2add06748d0640456517')
-          except Exception:flag('fetch_origin',False)
-          flag('space_build',shutil.disk_usage(root).free>3600*1024**2)
-          flag('project_config',local(['inspect','--format','{{index .Config.Labels "com.docker.compose.project.config_files"}}','funecob-web']).split(',')==['/root/funecob/docker-compose.yml'])
-          flag('front_clean',not run("git","status","--porcelain","--","src","public","Dockerfile","package.json","bun.lock","nginx.conf","vite.config.ts"))
-          flag('source_ready',all(match(k,v) for k,v in {"Dockerfile":"246b2a365590cba9a678d0666c716c5ce74cc282","bun.lock":"3049c256c39f636b765dcd5b8bb24025aa524c89","nginx.conf":"b1acad0eb64eacd751e266e02168ec9c0bcda352","package.json":"21faef1bdbe213d4e19496adcd25d02b8c361d00","src/pages/WhatsApp.tsx":"36b0bbe758f154c25792833dec8ff3f3a4119c93","vite.config.ts":"a9b992f84195c811886ee3f78c9686cbf708952f"}.items()))
+
+          flag("global_off",local(["exec",api,"node","-e","console.log(process.env.WEBHOOK_GLOBAL_ENABLED==='true'?'on':'off')"])=="off")
+          flag("hook_none",len(hooks)==0)
+          flag("hook_one",len(hooks)==1)
+          flag("hook_ping",local(["exec",api,"node","-e","fetch('http://funecob-kong:8000/functions/v1/whatsapp-webhook?ping=1',{signal:AbortSignal.timeout(7000)}).then(async r=>console.log(r.status===401 && (await r.json()).auth==='enabled'?'ok':'bad')).catch(()=>console.log('bad'))"])=="ok")
+          variant=probe.split("async function getState")[0].replace('/instance/connectionState/','/webhook/find/')+"""
+          fetch(url, {headers:{apikey:process.env.AUTHENTICATION_API_KEY},signal:AbortSignal.timeout(5000),redirect:'error'}).then(async r=>{
+          if(!r.ok){console.log(r.status===404?'empty':'error');return;}
+          let s=await r.json().catch(()=>null);console.log(s?.url || s?.webhook?.url?'configured':'empty');
+          }).catch(()=>console.log('error'))"""
+          flag("hook_new",local(["exec","-i",api,"node","-e",variant],name)=="empty")
+          flag("queue_ready",db('funecob-db',"select count(*) from whatsapp_queue where status='sending' or (status in ('retry','queued') and (scheduled_for is null or scheduled_for<now()))")=='0')
+          flag("primary",db("funecob-db","select count(*) from whatsapp_instances where name='"+name+"' and collector_id is null and status='connected'")=="1")
+          flag("stats",db("funecob-db","select count(*) from information_schema.columns where table_name='whatsapp_queue' and table_schema='public' and column_name in ('sent_at','failed_at','error_message','delivery_status','provider_message_id','scheduled_for')")=="6")
+          flag('alias',bool(re.fullmatch(r'http://[a-zA-Z0-9_-]*evolution[a-zA-Z0-9_-]*:[0-9]{2,5}/?',target or '')))
+          flag("queue_marks",db("funecob-db","select count(*) from information_schema.columns where table_schema='public' and table_name='whatsapp_queue' and column_name in ('dispatch_started_at','claimed_at','updated_at')")=="0")
+          flag("deno_cli",local(["exec","funecob-edge-functions","sh","-c","command -v deno >/dev/null && echo ok || echo missing"])=="ok")
+          flag("edge_hook", "webhook_auth_success" in Path('supabase/functions/whatsapp-webhook/index.ts').read_text() and "x-webhook-secret" in Path('supabase/functions/whatsapp-webhook/index.ts').read_text())
+          flag("env_match",local(["exec","funecob-edge-functions","sh","-c",'test -n "$EVOLUTION_API_KEY" && test -n "$EVOLUTION_API_URL" && echo ok || echo missing'])=="ok")
+          flag("cron_mount",any('/deploy/cron' in t for t in local(["inspect","--format","{{range .Mounts}}{{.Source}}{{println}}{{end}}","funecob-cron"]).splitlines()))
+          flag("idle_health",not any('early termination' in x.lower() or 'worker error' in x.lower() for x in sp.run(['docker','logs','--tail','500','--since','1h','funecob-edge-functions'],stdout=sp.PIPE,stderr=sp.STDOUT,text=True).stdout.splitlines()))
           emitted('complete')
           PYTHON
           ); then
@@ -143,7 +146,7 @@ jobs:
           # A second allow-list on the runner prevents accidental output from remote login scripts.
           python3 -I -B -c '
           import sys
-          allowed=set("ok review mgr panel_src sender webhook entry schedule health config manual shared dbcheck webbuild main_base main_branch space clean compose edge_mount db auth rest realtime storage kong web cron edge_functions queue_tick pix_tick workers canceled timeouts delivery unhandled site api ev_network ev_host rt ws dns tls network gateway graphql other healthcheck registered after requires_pairing connect_once pending env global instance loopback bridge https absent same gateway public_api keys_aligned effective_route columns queue_timestamp assets server_git no_stuck app_target conn_main other provider_message_id delivery_status client_id updated_at failed_at sent_at scheduled_for none_active no_duplicate endpoint link callback event_type compose_web image_tag api_dns api_https active_session sync panel_open hook_record hook_set hook_present hook_registered hook_events hook_signed hook_internal hook_external secret_ready internal_kong container_match status_age seen_main ignore fetch_origin space_build project_config front_clean source_ready connected disconnected pairing panel live unavailable api_error unknown manager original different empty_qr qr_call probe_connected probe_other observed lt_1h lt_6h lt_12h lt_24h lt_48h older before_start after_start saved last_disconnect removed replaced timeout conflict unspecified no_reason_recorded no_session ambiguous metadata_unavailable connecting close host_up evolution_up app_up near_boot separate_start new_container existing_container same_window first_closed lookup_failed credential_error session_conflict link_failed first_setup redis_error limit_reached signed_in near_start later service running exited restarting paused created dead unknown prior_restart out_of_memory started_within_48h up_over_48h service_not_found no_matching_events logs_unavailable complete closed reconnecting retries_exhausted session_replaced logged_out logout_event session_removed restart_event bad_session network_error store_error db_disconnected new_qr open one multiple order reason_401 reason_403 reason_408 reason_411 reason_428 reason_440 reason_500 reason_503 reason_515 reason_516".split())
+          allowed=set("ok review global_off hook_none hook_one hook_ping hook_new queue_ready primary stats alias queue_marks deno_cli edge_hook env_match cron_mount idle_health mgr panel_src sender webhook entry schedule health config manual shared dbcheck webbuild main_base main_branch space clean compose edge_mount db auth rest realtime storage kong web cron edge_functions queue_tick pix_tick workers canceled timeouts delivery unhandled site api ev_network ev_host rt ws dns tls network gateway graphql other healthcheck registered after requires_pairing connect_once pending env global instance loopback bridge https absent same gateway public_api keys_aligned effective_route columns queue_timestamp assets server_git no_stuck app_target conn_main other provider_message_id delivery_status client_id updated_at failed_at sent_at scheduled_for none_active no_duplicate endpoint link callback event_type compose_web image_tag api_dns api_https active_session sync panel_open hook_record hook_set hook_present hook_registered hook_events hook_signed hook_internal hook_external secret_ready internal_kong container_match status_age seen_main ignore fetch_origin space_build project_config front_clean source_ready connected disconnected pairing panel live unavailable api_error unknown manager original different empty_qr qr_call probe_connected probe_other observed lt_1h lt_6h lt_12h lt_24h lt_48h older before_start after_start saved last_disconnect removed replaced timeout conflict unspecified no_reason_recorded no_session ambiguous metadata_unavailable connecting close host_up evolution_up app_up near_boot separate_start new_container existing_container same_window first_closed lookup_failed credential_error session_conflict link_failed first_setup redis_error limit_reached signed_in near_start later service running exited restarting paused created dead unknown prior_restart out_of_memory started_within_48h up_over_48h service_not_found no_matching_events logs_unavailable complete closed reconnecting retries_exhausted session_replaced logged_out logout_event session_removed restart_event bad_session network_error store_error db_disconnected new_qr open one multiple order reason_401 reason_403 reason_408 reason_411 reason_428 reason_440 reason_500 reason_503 reason_515 reason_516".split())
           complete=False
           for line in sys.stdin:
               parts=line.split()

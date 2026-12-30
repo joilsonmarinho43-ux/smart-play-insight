@@ -1,0 +1,110 @@
+name: FuneCob service health
+on:
+  push:
+    branches: ["ops/wa-health-20261229"]
+    paths: [".github/workflows/wa-health-20261229.yml"]
+permissions: {}
+jobs:
+  connection-health:
+    if: github.repository == 'joilsonmarinho43-ux/smart-play-insight' && github.actor == github.repository_owner && github.run_attempt == 1 && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify plan and date availability without modifying any accounts or invoices
+        shell: bash
+        env:
+          VPS_HOST: ${{ secrets.NEXUS_VPS_HOST }}
+          VPS_USER: ${{ secrets.NEXUS_VPS_USER }}
+          VPS_PORT: ${{ secrets.NEXUS_VPS_PORT }}
+          VPS_SSH_KEY: ${{ secrets.NEXUS_VPS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          set +x
+          if [[ -z "$VPS_HOST" || -z "$VPS_USER" || -z "$VPS_SSH_KEY" ]]; then
+            echo "CHECK connection_not_configured"
+            exit 1
+          fi
+          [[ "$VPS_HOST" =~ ^[a-zA-Z0-9:][a-zA-Z0-9.:-]*$ && "$VPS_USER" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ && "${VPS_PORT:-22}" =~ ^[0-9]{1,5}$ ]] || exit 2
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -f "$work/key" "$work/known_hosts" "$work/known_hosts.old"; rmdir "$work" || true' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" > "$work/key"
+          unset VPS_SSH_KEY
+          if ! summary=$(timeout 155 ssh -T -i "$work/key" -p "${VPS_PORT:-22}" -l "$VPS_USER" \
+              -o ConnectTimeout=12 -o ConnectionAttempts=1 -o IdentitiesOnly=yes -o BatchMode=yes \
+              -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$work/known_hosts" \
+              -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no -o LogLevel=ERROR \
+              "$VPS_HOST" 'python3 -I -B -' 2>/dev/null <<'PYTHON'
+          import subprocess as sp
+          import re, datetime as dt, time
+          def local(args,data=None,wait=12):
+              return sp.check_output(["docker",*args],input=data,timeout=wait,stderr=sp.DEVNULL,text=True).strip()
+          def db(service,sql):
+              stmt="BEGIN READ ONLY; SET LOCAL statement_timeout='2500ms'; SET LOCAL lock_timeout='500ms'; "+sql+"; ROLLBACK;"
+              cli='exec psql -X -w -qAt -v ON_ERROR_STOP=1 -U "$'+'{POSTGRES_USER:-postgres}" -d "$'+'{POSTGRES_DB:-postgres}"'
+              return local(["exec","-i","-u","postgres",service,"sh","-c",cli],stmt)
+          def emitted(category,*parts):
+              print("CHECK",category,*parts)
+          def age(ts):
+              delta=time.time()-float(ts)
+              return "lt_1h" if delta<3600 else "lt_6h" if delta<21600 else "lt_24h" if delta<86400 else "older"
+          
+          import os, pathlib, shutil
+          from pathlib import Path
+          root=Path("/root/funecob")
+          os.chdir(root)
+          def run(*args,wait=20):
+              return sp.check_output(args,text=True,stderr=sp.DEVNULL,timeout=wait).strip()
+          def flag(key,cond):
+              emitted(key,"ok" if cond else "review")
+          def match(path,digest):
+              return Path(path).is_file() and run("git","hash-object",path)==digest
+          import json, tempfile, stat
+          def app(sql):return db('funecob-db',sql)
+          
+          def chk(k,q):
+              try:flag(k,app(q)=='t')
+              except sp.SubprocessError:emitted(k,'error')
+          scope="""WITH target AS (select id as oid from public.organizations where logo_url like '%/branding/sol-da-vida.png'), clients_base AS (select c.id, t.oid from public.clients c join target t on c.organization_id=t.oid), blocked AS (select c.id,c.oid from clients_base c where not exists(select 1 from invoices i where i.client_id=c.id and i.organization_id=c.oid and i.status='aberto' and i.paid_date is null)) """
+          for k,q in [
+          ("active_scope","select count(*)=1 from target"),
+          ("locked_without_bill","select exists(select 1 from blocked)"),
+          ("no_history","select exists(select 1 from blocked b where not exists (select 1 from invoices i where i.client_id=b.id and i.organization_id=b.oid))"),
+          ("has_history","select exists(select 1 from blocked b join invoices i on i.client_id=b.id and i.organization_id=b.oid)"),
+          ("has_past_plan","select exists(select 1 from blocked b join invoices i on i.client_id=b.id and i.organization_id=b.oid where i.plan_id is not null)"),
+          ("can_choose","select exists(select 1 from public.plans p join target t on p.organization_id=t.oid where p.active)"),
+          ("multiple_plans","select count(*)>1 from public.plans p join target t on p.organization_id=t.oid where p.active"),
+          ("has_multiple_bills","select exists(select 1 from clients_base b join invoices i on i.client_id=b.id and i.organization_id=b.oid where status='aberto' and paid_date is null group by b.id having count(*)>1)"),
+          ("has_open","select exists(select 1 from clients_base b join invoices i on i.client_id=b.id and i.organization_id=b.oid where status='aberto' and paid_date is null)"),
+          ("stored_defaults","select exists(select 1 from information_schema.columns where table_schema='public' and table_name='clients' and column_name in ('plan_id','due_date','next_plan_id','next_due_date','billing_plan_id','billing_due_date'))"),
+          ("guard_date","select exists(select 1 from pg_trigger t join pg_proc p on p.oid=t.tgfoid where tgrelid='public.invoices'::regclass and not tgisinternal and t.tgenabled<>'D' and p.prosrc ilike '%due_date%' and (tgtype::int&16)>0)"),
+          ("guard_client","select exists(select 1 from pg_trigger t join pg_proc p on p.oid=t.tgfoid where tgrelid='public.clients'::regclass and not tgisinternal and t.tgenabled<>'D' and p.prosrc ilike '%invoice%' and (tgtype::int&16)>0)"),
+          ("anchor","select exists(select 1 from pg_proc where proname='client_original_due_day')"),
+          ("anchor_dependency","select exists(select 1 from pg_proc where proname='generate_next_recurrence' and prosrc ilike '%client_original_due_day%')"),
+          ("recurrence_trg","select exists(select 1 from pg_trigger t join pg_proc p on p.oid=t.tgfoid where tgrelid='public.invoices'::regclass and not tgisinternal and t.tgenabled<>'D' and p.prosrc ilike '%generate_next_recurrence%')"),
+          ("plan_fk","select exists(select 1 from pg_constraint where conrelid='public.plans'::regclass and contype='p')"),
+          ("edited_bill","select exists(select 1 from system_logs s join target t on s.organization_id=t.oid where s.action='client.update' and s.created_at>now()-interval '5 hours' and details->>'invoice_id' is not null)"),
+          ("edited_info","select exists(select 1 from system_logs s join target t on s.organization_id=t.oid where s.action='client.update' and s.created_at>now()-interval '5 hours')"),
+          ("rpc_ready","select exists(select 1 from pg_proc where proname='save_client_edit' and not prosecdef)"),
+          ("saved_image","select exists(select 1 from public.organizations o join target t on o.id=t.oid where o.message_image_enabled and message_image_url is not null)")]:
+              chk(k,scope+q)
+          flag('current_web',local(['inspect','--format','{{.Image}}','funecob-web'])==local(['image','inspect','--format','{{.Id}}','funecob/web:validated-03950c22eaf1ed']))
+          emitted('complete')
+          PYTHON
+          ); then
+            echo "CHECK connection_or_diagnostic_failed"
+            exit 1
+          fi
+          # A second allow-list on the runner prevents accidental output from remote login scripts.
+          python3 -I -B -c '
+          import sys
+          allowed=set("ok complete review error active_scope locked_without_bill no_history has_history has_past_plan can_choose multiple_plans has_multiple_bills has_open stored_defaults guard_date guard_client anchor anchor_dependency recurrence_trg plan_fk edited_bill edited_info rpc_ready saved_image current_web".split())
+          complete=False
+          for line in sys.stdin:
+              parts=line.split()
+              if 1<len(parts)<=14 and parts[0]=="CHECK" and set(parts[1:])<=allowed:
+                  print(*parts)
+                  complete |= parts==["CHECK","complete"]
+          if not complete:
+              sys.exit(1)
+          ' <<< "$summary"

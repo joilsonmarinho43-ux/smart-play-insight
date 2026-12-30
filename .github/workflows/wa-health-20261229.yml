@@ -8,9 +8,9 @@ jobs:
   connection-health:
     if: github.repository == 'joilsonmarinho43-ux/smart-play-insight' && github.actor == github.repository_owner && github.run_attempt == 1 && !github.event.deleted
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 6
     steps:
-      - name: Install verified receipt handling and preserve server overrides
+      - name: Confirm public release health and scheduled message status
         shell: bash
         env:
           VPS_HOST: ${{ secrets.NEXUS_VPS_HOST }}
@@ -30,7 +30,7 @@ jobs:
           trap 'rm -f "$work/key" "$work/known_hosts" "$work/known_hosts.old"; rmdir "$work" || true' EXIT
           printf '%s\n' "$VPS_SSH_KEY" > "$work/key"
           unset VPS_SSH_KEY
-          if ! summary=$(timeout 450 ssh -T -i "$work/key" -p "${VPS_PORT:-22}" -l "$VPS_USER" \
+          if ! summary=$(timeout 220 ssh -T -i "$work/key" -p "${VPS_PORT:-22}" -l "$VPS_USER" \
               -o ConnectTimeout=12 -o ConnectionAttempts=1 -o IdentitiesOnly=yes -o BatchMode=yes \
               -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$work/known_hosts" \
               -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no -o LogLevel=ERROR \
@@ -118,202 +118,149 @@ jobs:
           branch="main"
           candidate="funecob/web:validated-3af1413cc804"
 
-          import tempfile, stat
-          def ensure(lab,rule):
-              if not rule:
-                  emitted(lab,'review')
-                  emitted('complete')
-                  raise SystemExit(0)
-              emitted(lab,'ok')
-          def stage(lab,fn):
-              try:return fn()
-              except Exception:
-                  ensure(lab,False)
-          def app(sql):return db('funecob-db',sql)
-          def git(*args):return run("git",*args,wait=50)
-          def compose(*args,wait=30):
-              return local(['compose','--env-file','.env','-p','funecob','-f','docker-compose.yml',*args],wait=wait)
-          def check_files():
-              return all(not Path(p).is_symlink() and Path(p).resolve().is_relative_to(root) and (match(p,d) if d else not Path(p).exists()) for p,d in previous.items())
-          ensure('release',all(match(p,h) for p,h in expected.items()))
-          ensure('version',git('rev-parse',commit+'^{commit}')==commit)
-          ensure('health_tag',local(['inspect','--format','{{.Config.Image}}','funecob-web'])=='funecob/web:latest')
-          tag_before=candidate
-          image_before=local(['inspect','--format','{{.Image}}','funecob-web'])
-          ensure('backup',image_before==local(['image','inspect','--format','{{.Id}}',tag_before]))
-          old_release=commit
-          original=expected.copy()
-          upgrade={"supabase/functions/whatsapp-webhook/index.ts":"fa1e1dd7f662f8035e9f27982633354a85d8fb4f","supabase/functions/_shared/deliveryStatus.ts":"7775c4a8fc3d8119851b4b8c2cbf92f184d74288","src/test/whatsappReceipts.test.ts":"e8d63b6699978bc1c855e5edeb49722882ee3049","src/pages/WhatsApp.tsx":"57dde469e607388f81190617dcfa91dca1de9ed8"}
+          latest="ce41046712e76e7ff631101bf0808fb3f1a3fec0"
+          expected.update({"supabase/functions/whatsapp-webhook/index.ts":"fa1e1dd7f662f8035e9f27982633354a85d8fb4f","supabase/functions/_shared/deliveryStatus.ts":"7775c4a8fc3d8119851b4b8c2cbf92f184d74288","src/test/whatsappReceipts.test.ts":"e8d63b6699978bc1c855e5edeb49722882ee3049","src/pages/WhatsApp.tsx":"57dde469e607388f81190617dcfa91dca1de9ed8"})
           candidate="funecob/web:validated-57dde469e607"
-          expected.update(upgrade)
-          commit="ce41046712e76e7ff631101bf0808fb3f1a3fec0"
-          branch="main"
-          stage("fetch_origin",lambda:git("fetch","--no-tags","--no-recurse-submodules","origin","refs/heads/"+branch))
-          ensure("version",git("rev-parse","FETCH_HEAD")==commit)
-          ensure("objects",all(git("rev-parse",commit+":"+p)==d for p,d in expected.items()))
-          ensure("receipt_path",match("supabase/functions/_shared/deliveryStatus.ts","842630f6af94ce0e03a9ce9bbe2ed230c1108d03"))
-          import fcntl
-          lockfp=open("/run/lock/funecob-release.lock","a")
-          fcntl.flock(lockfp,fcntl.LOCK_EX|fcntl.LOCK_NB)
-          tag_rollback='funecob/web:before-'+commit[:12]
-          local(["image","tag",image_before,tag_rollback])
-          image_new=stage("image_ready",lambda:local(['image','inspect','--format','{{.Id}}',candidate]))
-          ensure('image_ready',image_new.startswith("sha256:") and image_before==local(['image','inspect','--format','{{.Id}}','funecob/web:latest']))
-          ensure('preview',local(["run","--network","none","--rm","--entrypoint","sh",candidate,"-c","test -s /usr/share/nginx/html/index.html && grep -rl 'delivery_status' /usr/share/nginx/html/assets | head -1 | grep -q . && echo ok || echo review"],wait=20)=="ok")
-          ensure("idle",app("select count(*) from whatsapp_queue where status='sending'")=="0")
-
           source="supabase/functions/whatsapp-webhook/index.ts"
-          helper="supabase/functions/_shared/deliveryStatus.ts"
-          test="src/test/whatsappReceipts.test.ts"
-          ui="src/pages/WhatsApp.tsx"
-          ensure("regular",all(not Path(p).is_symlink() and Path(p).resolve().is_relative_to(root) for p in upgrade))
-          ensure("new_test",not Path(test).exists())
-          def file_bytes(rev,p):return sp.check_output(['git','show',rev+':'+p],timeout=15,stderr=sp.DEVNULL)
-          def digest(blob):return sp.check_output(['git','hash-object','--stdin'],input=blob,timeout=15,stderr=sp.DEVNULL).decode().strip()
-          prior=file_bytes(old_release,source)
-          incoming=file_bytes(commit,source)
-          current=Path(source).read_bytes()
-          def receipt_block(body,start):
-              a=body.index(start)
-              b=body.index(b"async function handleMessage(",a)
-              return body[a:b]
-          oldpart=receipt_block(prior,b'function extractProviderMessageId')
-          newpart=receipt_block(incoming,b'function extractDeliveryStatus')
-          before_import=prior.splitlines()[0]
-          after_import=incoming.splitlines()[0]
-          ensure("extract",current.count(oldpart)==1 and current.count(before_import)==1)
-          ensure("isolated",prior.replace(before_import,after_import,1).replace(oldpart,newpart,1)==incoming)
-          patched=current.replace(before_import,after_import,1).replace(oldpart,newpart,1)
-          ensure("preserved",patched.replace(after_import,before_import,1).replace(newpart,oldpart,1)==current)
-          replacements={k:file_bytes(commit,k) for k in (helper,ui,test)}
-          replacements[source]=patched
-          previous={p:git('hash-object',p) if Path(p).exists() else '' for p in replacements}
-          expected_local={p:digest(b) for p,b in replacements.items()}
-          ensure("checked",all(expected_local[p]==upgrade[p] for p in (helper,ui,test)))
-          snapshot=Path(tempfile.mkdtemp(prefix="funecob-before-"+commit[:12]+"-",dir="/root"))
-          snapshot.chmod(0o700)
-          for p,sha in previous.items():
-              if not sha:continue
-              dest=snapshot/p
-              dest.parent.mkdir(parents=True,exist_ok=True)
-              shutil.copy2(p,dest)
-              ensure("backup_file",git("hash-object",str(dest))==sha)
-          (snapshot/"release.json").write_text(json.dumps({"source":previous,"new":expected_local,"commit":commit,"web_before":image_before,"web_candidate":image_new}))
-          before_protected={p:git('hash-object',p) for p in ['docker-compose.yml','supabase/functions/baixa-manual/index.ts','supabase/functions/whatsapp-sender/index.ts','supabase/functions/whatsapp-manager/index.ts']}
-          def put_bytes(p,blob,mode):
-              target=Path(p)
-              with tempfile.NamedTemporaryFile(dir=target.parent,delete=False) as fp:
-                  fp.write(blob)
-                  os.fchmod(fp.fileno(),mode)
-                  fp.flush()
-                  os.fsync(fp.fileno())
-              os.replace(fp.name,target)
-          def assert_ok(ok):
-              if not ok: raise RuntimeError()
-          def web_ok():
-              for _ in range(17):
-                  try:
-                      if run("curl","-sS","--max-time","5","-o","/dev/null","-w","%{http_code}","https://financeiro.funecob.com.br/healthz")=="200" and local(['inspect','--format','{{.State.Health.Status}}','funecob-web'])=='healthy':
-                          return True
-                  except sp.SubprocessError:pass
-                  time.sleep(2)
-              return False
-          def switch(image_id):
-              local(['image','tag',image_id,'funecob/web:latest'])
-              compose('up','-d','--no-deps','--no-build','--pull','never','funecob-web',wait=70)
-              assert_ok(local(['inspect','--format','{{.Image}}','funecob-web'])==image_id)
-              assert_ok(web_ok())
-          def check_only():
-              command="""curl -fsS --max-time 38 -H "Authorization: Bearer $SERVICE_ROLE_KEY" -H "apikey: $SERVICE_ROLE_KEY" -H 'Content-Type: application/json' -X POST -d '{}' 'http://funecob-kong:8000/functions/v1/whatsapp-sender?sessions_only=1'"""
-              for _ in range(4):
-                  try:
-                      row=json.loads(local(['exec','funecob-cron','sh','-c',command],wait=43))
-                      if row.get('sessions_only') and row.get('success'):return row
-                  except (ValueError,sp.SubprocessError):pass
-                  time.sleep(3)
-              raise RuntimeError()
-          def endpoint_ok():
-              code=local(['exec','funecob-cron','curl','--max-time','12','-s','-w','%{http_code}','-o','/dev/null','http://funecob-kong:8000/functions/v1/whatsapp-manager'])
-              return code=='401'
-          def signed_ping():
-              callback=probe.split("async function getState")[0].replace('/instance/connectionState/','/webhook/find/')+"""
-          async function ping(){
-                const resp=await fetch(url,{headers:{apikey:process.env.AUTHENTICATION_API_KEY},redirect:'error',signal:AbortSignal.timeout(4000)});
-                if(!resp.ok)return 'unavailable';
-                const payload=await resp.json();
-                const h=payload?.webhook||payload;
-                if(!h?.enabled||!h.url)return 'absent';
-                const u=new URL(h.url);
-                if(u.origin!=='http://funecob-kong:8000'||u.pathname!=='/functions/v1/whatsapp-webhook'||!u.searchParams.get("secret")||u.username||u.password)return 'other';
-                u.searchParams.set("ping","1");
-                const res=await fetch(u,{method:'GET',redirect:'error',signal:AbortSignal.timeout(6500)});
-                const data=await res.json().catch(()=>({}));
-                return res.ok && data.ok && data.auth==='enabled'?'ok':res.status===401?'credential_error':'api_error';
-              }
-          ping().then(s=>console.log(s)).catch(()=>console.log('unavailable'))
-              """
-              ping="unavailable"
-              try:
-                  ping=local(["exec","-i",api,"node","-e",callback],name,15)
-                  if ping in ('ok','other','credential_error','api_error','absent','unavailable'):emitted("callback",ping)
-              except sp.SubprocessError:flag("callback",False)
-              return ping=='ok'
-          applied=[]
-          reloaded=False
-          switched=False
-          phase='files'
-          try:
-              assert_ok(check_files())
-              for path,blob in replacements.items():
-                  mode=stat.S_IMODE(Path(path).stat().st_mode) if previous[path] else 0o644
-                  put_bytes(path,blob,mode)
-                  applied.append(path)
-                  assert_ok(match(path,expected_local[path]))
-              flag("files",True)
-              phase='reload'
-              assert_ok(app("select count(*) from whatsapp_queue where status='sending'")=="0")
-              reloaded=True
-              local(['restart','--time','20','funecob-edge-functions'],wait=50)
-              time.sleep(5)
-              phase='probe'
-              diagnostic=check_only()
-              flag("probe",True)
-              flag("automatic",bool(diagnostic.get("ready")))
-              phase="callback"
-              assert_ok(signed_ping())
-              phase="manager"
-              assert_ok(endpoint_ok())
-              flag("manager",True)
-              phase='switch'
-              switched=True
-              switch(image_new)
-              flag("switch",True)
-              actual=local(['exec','funecob-web','cat','/usr/share/nginx/html/index.html'])
-              public=run('curl','-fsS','--max-time','10','-H','Cache-Control: no-cache','https://financeiro.funecob.com.br/')
-              found=re.search('src="(/assets/[^"]+.js)"',actual)
-              assert_ok(found and found.group(1) in public)
-              flag("public_build",True)
-              phase="preserved"
-              assert_ok(all(match(p,d) for p,d in before_protected.items()))
-              flag("preserved",True)
-              flag("published",True)
-          except Exception:
-              flag(phase,False)
-              try:
-                  for path in reversed(applied):
-                      if not match(path,expected_local[path]):raise RuntimeError()
-                      if previous[path]:
-                          old=snapshot/path
-                          put_bytes(path,old.read_bytes(),stat.S_IMODE(old.stat().st_mode))
-                      else:
-                          Path(path).unlink()
-                  if reloaded:local(['restart','--time','20','funecob-edge-functions'],wait=50)
-                  if switched:switch(image_before)
-                  flag('rollback',check_files())
-              except Exception:flag('rollback',False)
-              emitted("complete")
-              raise SystemExit(0)
+          expected.pop(source)
+          old=run("git","show",commit+":"+source)
+          new=run("git","show",latest+":"+source)
+          current=Path(source).read_text()
+          def block(src,a):
+              return src[src.index(a):src.index("async function handleMessage(",src.index(a))]
+          flag("verified_receipts",block(new,'function extractDeliveryStatus') in current and new.splitlines()[0] in current)
+          flag("deployed_ui",local(['image','inspect','--format','{{.Id}}',candidate])==local(['inspect','--format','{{.Image}}','funecob-web']))
 
+          def app(sql):return db("funecob-db",sql)
+          flag("release",all(match(p,h) for p,h in expected.items()))
+          flag("deployed_migration",app("select count(*) from public.schema_migrations where version='20261230010000_whatsapp_recovery.sql'")=="1")
+          flag("new_columns",app("select count(*) from information_schema.columns where table_schema='public' and ((table_name='whatsapp_instances' and column_name in ('recovery_after','recovery_attempts','send_after')) or (table_name='whatsapp_queue' and column_name in ('dispatch_started_at','claimed_at')))")=="5")
+          flag("panel_open",app("select count(*) from whatsapp_instances where name='"+name+"' and status='connected' and recovery_after is null")=='1')
+          flag("none_active",app("select count(*) from whatsapp_queue where status in ('queued','retry') and (scheduled_for is null or scheduled_for<now())")=="0")
+          flag("no_stuck",app("select count(*) from whatsapp_queue where status='sending' and (claimed_at is null or claimed_at<now()-interval '5 minutes')")=="0")
+          flag("no_duplicate",app("select count(*) from whatsapp_queue where status in ('queued','retry') and (provider_message_id is not null or sent_at is not null or dispatch_started_at is not null)")=="0")
+          flag("unique_ack",app("select count(*) from (select provider_message_id from whatsapp_queue where claimed_at is not null and provider_message_id is not null group by 1 having count(*)>1) d")=="0")
+          flag("accepted",app("select count(*)>0 from whatsapp_queue where claimed_at is not null and sent_at is not null and provider_message_id is not null and status='sent'")=="t")
+          flag("confirmed",app("select count(*)>0 from whatsapp_queue where claimed_at is not null and delivery_status in ('delivered','read')")=="t")
+          flag("clean_queue",app("select count(*) from whatsapp_queue where claimed_at is not null and status='failed'")=="0")
+          flag("lookup_ok",app("select count(*) from whatsapp_queue where status='retry' and error_message ilike '%HTTP 400%' and scheduled_for<now()+interval '5 minutes'")=="0")
+          flag("distinct",app("select count(*) from (select organization_id,phone,message from whatsapp_queue where claimed_at is not null and status='sent' group by 1,2,3 having count(*)>1) d")=="0")
+          flag("no_waiting",app("select count(*) from whatsapp_instances where name='"+name+"' and recovery_attempts>0")=="0")
+          flag("candidate",sp.run(["docker","image","inspect",candidate],stdout=sp.DEVNULL,stderr=sp.DEVNULL,timeout=10).returncode==0)
+          flag("space_build",shutil.disk_usage(root).free>2200*1024**2)
+
+          def inspect_delivery():
+              for key,rule in [
+                  ('was_acknowledged',"status='sent' and provider_message_id is not null and sent_at>now()-interval '8 minutes'"),
+                  ('has_receipt',"delivery_status in ('delivered','read')"),
+                  ('queued_failure',"status='failed'"),
+                  ('queue_processing',"status='sending'"),
+                  ('sent_no_ack',"status='sent' and provider_message_id is null"),
+                  ('oldest_timeout',"status='sending' and claimed_at<now()-interval '80 seconds'")]:
+                  if app("select exists(select 1 from whatsapp_queue where claimed_at is not null and "+rule+")")=='t':emitted("observed",key)
+              flag('no_lease_race',app("select count(*) from (select sent_at-lag(sent_at) over (partition by organization_id order by sent_at) as delta from whatsapp_queue where claimed_at is not null and status='sent') s where delta<interval '18 seconds'")=="0")
+              flag('due_under_limit',app("select count(*)<20 from whatsapp_queue where status in ('queued','retry') and (scheduled_for is null or scheduled_for<now())")=='t')
+              flag('monitor',app("select to_regclass('public.system_health_metrics') is not null")=='t')
+              flag('unblocked',app("select count(*) from whatsapp_queue where claimed_at is not null and error_message ilike '%confira a conversa%'")=="0")
+              flag('ui_ready',local(['inspect','--format','{{.Image}}','funecob-web'])!=local(['image','inspect','--format','{{.Id}}','funecob/web:before-'+commit[:12]]))
+              edge_start=local(["inspect","--format","{{.State.StartedAt}}","funecob-edge-functions"])
+              def inspect_log(c):
+                  return sp.run(['docker','logs','--since',edge_start,'--tail','8000','funecob-'+c],stdout=sp.PIPE,stderr=sp.STDOUT,timeout=15).stdout.decode('utf8','ignore').lower()
+              cron_log=inspect_log("cron")
+              edge_log=inspect_log("edge-functions")
+              for fn,lab in [('whatsapp-sender','queue_tick'),('pix-ocr-retry','pix_tick')]:
+                  codes=re.findall(re.escape(fn)+r" -> http (\d+)",cron_log)
+                  if codes:emitted(lab,*[("ok" if c.startswith("2") else ("timeout" if c=="000" else "other")) for c in codes[-5:]])
+              for tag,term in [('time_limit','wall clock time limit reached'),('warning','wall clock time limit warning'),('early','early termination'),('denied','"event":"webhook_auth_failed"'),('hooks_ok','"event":"webhook_auth_success"'),('hook_error','[wa-webhook] handle error'),('recovery','[whatsapp-sender] recovery'),('accepted_media','v2-branded-image'),('accepted_text','v2-text'),('worker_fail','worker error'),('worker_fail','worker failed')]:
+                  if term in edge_log:emitted('observed',tag)
+              v=local(['exec','funecob-cron','curl','--max-time','8','-s','-w','%{http_code}','-o','/dev/null','http://funecob-kong:8000/functions/v1/whatsapp-manager'])
+              flag("manager_auth",v=='401')
+          inspect_delivery()
+          flag("status_cols",app("select count(*) from information_schema.columns where table_schema='public' and table_name='whatsapp_messages' and column_name in ('delivered_at','read_at','failed_at','provider_message_id','sent_at','instance_id','organization_id')")=="7")
+          flag("unique_scope",app("select count(*) from whatsapp_instances where name='"+name+"'")=="1")
+          check_ids=app("""SELECT q.provider_message_id FROM whatsapp_queue q JOIN whatsapp_instances i ON i.organization_id=q.organization_id
+          WHERE i.name='"""+name+"""' AND q.claimed_at IS NOT NULL AND q.status='sent' and q.provider_message_id is not null and q.sent_at>=now()-interval '2 hours' ORDER BY q.sent_at DESC limit 40""").splitlines()
+          if check_ids and all(re.fullmatch('[A-Za-z0-9_.-]{3,120}',x) for x in check_ids):
+              ids=",".join("'"+x+"'" for x in check_ids)
+              source_sql="""select coalesce(upper(m.status),''),exists(select 1 from public."MessageUpdate" u where u."messageId"=m.id and u."instanceId"=i.id and upper(u.status) in ('DELIVERY_ACK','READ','PLAYED')) from public."Message" m join public."Instance" i on i.id=m."instanceId" where i.name='"""+name+"""' and (m.key->>'fromMe')='true' and (m.key->>'id') in ("""+ids+")"
+              try:
+                  statuses=db(stores[0],source_sql).splitlines()
+                  flag("matched",len(statuses)>0 and len(statuses)==len(check_ids))
+                  flag("received",any(row.split('|')[0] in ('READ','DELIVERY_ACK','PLAYED') or row.endswith('|t') for row in statuses))
+                  for k in ('SERVER_ACK','PENDING','DELIVERY_ACK','READ','PLAYED','ERROR'):
+                      if any(row.split('|')[0]==k for row in statuses):emitted('observed','state_'+k.lower())
+                  flag("provider_ok",not any(row.startswith('ERROR') or row.startswith('FAILED') for row in statuses))
+              except sp.SubprocessError:flag("metadata_unavailable",False)
+              flag('local_receipt',app("select count(*)>0 from whatsapp_queue where claimed_at is not null and delivery_status in ('read','delivered')")=='t')
+              flag("outgoing_present",app("select count(*) from whatsapp_messages where provider_message_id in ("+ids+") and direction='outgoing'")==str(len(check_ids)))
+          else:flag('matched',False)
+          edge=sp.run(['docker','logs','--since','15m','--tail','10000','funecob-edge-functions'],stdout=sp.PIPE,stderr=sp.STDOUT,timeout=15).stdout.decode('utf8','ignore').lower()
+          for lab,needle in [('no_id','without usable id/status'),('event_received','delivery update'),('callback_error','[wa-webhook] handle error'),('failed_verify','[whatsapp-sender] worker failed'),('auth_error','"event":"webhook_auth_failed"')]:
+              if needle in edge:emitted('observed',lab)
+
+          flag("no_auto_replay",app("select count(*) from whatsapp_queue where claimed_at is not null and created_at<now()-interval '2 days'")=="0")
+          try:
+              flag("health_view",app("select exists(select 1 from system_health_metrics m join whatsapp_instances i on i.organization_id=m.organization_id where i.name='"+name+"' and m.wa_instances_connected>0)")=="t")
+          except sp.SubprocessError:flag("health_view",False)
+          flag("no_failed_lookup",app("select count(*) from whatsapp_queue where status in ('queued','retry') and error_message like '%HTTP 400%'")=='0')
+          flag("no_queued_expired",app("select count(*) from whatsapp_queue where status in ('queued','retry') and scheduled_for < now()-interval '10 minutes'")=='0')
+          flag("sender_running",app("select count(*)>0 from whatsapp_queue where status='sent' and claimed_at>now()-interval '5 minutes'")=='t')
+          flag("no_failure_after_release",app("SELECT count(*) FROM whatsapp_queue WHERE failed_at>now()-interval '10 min' AND claimed_at IS NOT NULL")=='0')
+          flag("messages_synced",app("""select count(*) from whatsapp_queue q where q.status='sent' and q.claimed_at is not null and not exists(select 1 from whatsapp_messages m where m.organization_id=q.organization_id and m.provider_message_id=q.provider_message_id and m.direction='outgoing')""")=='0')
+
+          callback=probe.split("async function getState")[0].replace('/instance/connectionState/','/webhook/find/')+"""
+          async function ping(){
+            const resp=await fetch(url,{headers:{apikey:process.env.AUTHENTICATION_API_KEY},redirect:'error',signal:AbortSignal.timeout(4000)});
+            if(!resp.ok)return 'unavailable';
+            const payload=await resp.json();
+            const h=payload?.webhook||payload;
+            if(!h?.enabled||!h.url)return 'absent';
+            const u=new URL(h.url);
+            if(u.origin!=='http://funecob-kong:8000'||u.pathname!=='/functions/v1/whatsapp-webhook'||!u.searchParams.get("secret")||u.username||u.password)return 'other';
+            u.searchParams.set("ping","1");
+            const res=await fetch(u,{method:'GET',redirect:'error',signal:AbortSignal.timeout(6500)});
+            const data=await res.json().catch(()=>({}));
+            return res.ok && data.ok && data.auth==='enabled'?'ok':res.status===401?'credential_error':'api_error';
+          }
+          ping().then(s=>console.log(s)).catch(()=>console.log('unavailable'))
+          """
+          try:
+              ping=local(["exec","-i",api,"node","-e",callback],name,15)
+              if ping in ('ok','other','credential_error','api_error','absent','unavailable'):emitted("callback",ping)
+          except sp.SubprocessError:flag("callback",False)
+
+          for lab,filter_sql in [('images','w."webhookBase64"'),('grouped','not w."webhookByEvents"'),('delivery_events',"w.events::text ilike '%MESSAGES_UPDATE%'"),('two_events',"jsonb_array_length(w.events::jsonb)=2")]:
+              try:flag(lab,db(stores[0],"""select count(*) from public."Webhook" w join public."Instance" i on w."instanceId"=i.id where i.name='"""+name+"' and "+filter_sql)=='1')
+              except sp.SubprocessError:pass
+          services="db auth rest realtime storage kong web cron edge-functions".split()
+          for s in services:
+              try:
+                  ok=local(["inspect","--format","{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}","funecob-"+s]).split()
+                  flag(s.replace("-","_"),ok[0]=="running" and ok[1] in ("none","healthy"))
+              except sp.SubprocessError:flag(s.replace("-","_"),False)
+          since=local(["inspect","--format","{{.State.StartedAt}}","funecob-edge-functions"])
+          def recent(s):
+              p=sp.run(["docker","logs","--since",since,"--tail","1200","funecob-"+s],stdout=sp.PIPE,stderr=sp.STDOUT,timeout=15)
+              return p.stdout.decode('utf-8','ignore').lower()
+          log=sp.run(["docker","logs","--since","8m","--tail","120","funecob-cron"],stdout=sp.PIPE,stderr=sp.STDOUT,timeout=10).stdout.decode('utf-8','ignore').lower()
+          for fn,lab in [('whatsapp-sender','queue_tick'),('pix-ocr-retry','pix_tick')]:
+              calls=re.findall(re.escape(fn)+r" -> http (\d+)",log)
+              flag(lab,len(calls)>0 and all(c.startswith("2") for c in calls[-3:]))
+          edge=recent("edge-functions")
+          for term,key in [("worker failed","worker_fail"),("history insert failed","history_error"),("worker error","workers"),("worker has been cancelled","canceled"),("wall clock","timeouts"),("failed to send","delivery"),("unhandled","unhandled")]:
+              flag(key,term not in edge)
+          for endpoint,key in [("https://financeiro.funecob.com.br/healthz","site"),("https://"+env['API_DOMAIN']+"/auth/v1/health","api")]:
+              try:flag(key,run("curl","-s","--max-time","8","-o","/dev/null","-w","%{http_code}",endpoint)=="200")
+              except sp.SubprocessError:flag(key,False)
+          if match('deploy/lib.sh','ed3226888f78cdc6f8ff82fc3d8bb1e07caa0969') and match('deploy/healthcheck.sh','23bc2db9eeb8a3299be2eb98b1efc5736dafca98'):
+              try:
+                  test=sp.run(['bash','deploy/healthcheck.sh'],stdout=sp.PIPE,stderr=sp.STDOUT,timeout=100)
+                  flag("healthcheck",test.returncode==0)
+                  for line in test.stdout.decode('utf8','ignore').splitlines():
+                      if '[ERRO]' in line:
+                          key=next((k for s,k in [('Evolution a partir','ev_network'),('Evolution API','ev_host'),('Realtime','rt'),('realtime/v1','ws'),('DNS','dns'),('HTTPS','tls'),('Edge','edge_functions'),('conectado a rede','network'),('Kong','gateway'),('Graph','graphql'),('REST','rest'),('Storage','storage')] if s in line),'other')
+                          flag(key,False)
+              except sp.TimeoutExpired:flag('healthcheck',False)
           emitted("complete")
           PYTHON
           ); then
@@ -323,7 +270,7 @@ jobs:
           # A second allow-list on the runner prevents accidental output from remote login scripts.
           python3 -I -B -c '
           import sys
-          allowed=set("ok review no_uncertain no_recent_failure no_backlog recent_success tenant_scope recently_updated reboot last_stable active_config has_migration cancel early fatal edge_run callback_seen callback_failed time_budget post_rejected payload no_timeouts waiting no_submit old_sending eligible booking few_due compile wall_error hook_error capacity rejected memory authorized unsigned status_400 status_401 status_403 status_500 status_502 status_503 status_504 status_546 clean_app new_fields fallback waiting_only unique_queue distinct_outgoing images grouped delivery_events two_events clock_day local_build version objects frontend build built preview deps asset_build missing source_base src_pending diff_is_mode safe_builder known_ui image_ready idle managed upstream backup_file backup migration files reload probe switch preserved published rollback automatic route_verified updates_enabled release health_tag public_build worker_fail history_error deployed_migration new_columns unique_ack accepted confirmed clean_queue lookup_ok distinct no_waiting candidate node_bin npm_bin bun_bin modules bun_layer nginx_layer node_layer stable_inputs pkg_net image_net shared_import shared_missing package_missing relative_missing media_missing permission was_acknowledged has_receipt queued_failure queue_processing sent_no_ack oldest_timeout no_lease_race due_under_limit monitor unblocked ui_ready time_limit warning denied hooks_ok recovery accepted_media accepted_text manager_auth repository_asset working_asset missing_source cross_import all_imports extract update handler receipt_path supports_v2 shared_helper status_cols unique_scope matched received provider_ok local_receipt outgoing_present no_id event_received callback_error failed_verify auth_error checked isolated regular new_test mgr panel_src sender webhook entry schedule health config manual shared dbcheck webbuild main_base main_branch space clean compose edge_mount db auth rest realtime storage kong web cron edge_functions queue_tick pix_tick workers canceled timeouts delivery unhandled site api ev_network ev_host rt ws dns tls network gateway graphql other healthcheck registered after requires_pairing connect_once pending env global instance loopback bridge https absent same gateway public_api keys_aligned effective_route columns queue_timestamp assets server_git no_stuck app_target conn_main other provider_message_id delivery_status client_id updated_at failed_at sent_at scheduled_for none_active no_duplicate endpoint link callback event_type compose_web image_tag api_dns api_https active_session sync panel_open hook_record hook_set hook_present hook_registered hook_events hook_signed hook_internal hook_external secret_ready internal_kong container_match status_age seen_main ignore fetch_origin space_build project_config front_clean source_ready connected disconnected pairing panel live unavailable api_error unknown manager original different empty_qr qr_call probe_connected probe_other observed lt_1h lt_6h lt_12h lt_24h lt_48h older before_start after_start saved last_disconnect removed replaced timeout conflict unspecified no_reason_recorded no_session ambiguous metadata_unavailable connecting close host_up evolution_up app_up near_boot separate_start new_container existing_container same_window first_closed lookup_failed credential_error session_conflict link_failed first_setup redis_error limit_reached signed_in near_start later service running exited restarting paused created dead unknown prior_restart out_of_memory started_within_48h up_over_48h service_not_found no_matching_events logs_unavailable complete closed reconnecting retries_exhausted session_replaced logged_out logout_event session_removed restart_event bad_session network_error store_error db_disconnected new_qr open one multiple order reason_401 reason_403 reason_408 reason_411 reason_428 reason_440 reason_500 reason_503 reason_515 reason_516".split())
+          allowed=set("ok review no_uncertain no_recent_failure no_backlog recent_success tenant_scope recently_updated reboot last_stable active_config has_migration cancel early fatal edge_run callback_seen callback_failed time_budget post_rejected payload no_timeouts waiting no_submit old_sending eligible booking few_due compile wall_error hook_error capacity rejected memory authorized unsigned status_400 status_401 status_403 status_500 status_502 status_503 status_504 status_546 clean_app new_fields fallback waiting_only unique_queue distinct_outgoing images grouped delivery_events two_events clock_day local_build version objects frontend build built preview deps asset_build missing source_base src_pending diff_is_mode safe_builder known_ui image_ready idle managed upstream backup_file backup migration files reload probe switch preserved published rollback automatic route_verified updates_enabled release health_tag public_build worker_fail history_error deployed_migration new_columns unique_ack accepted confirmed clean_queue lookup_ok distinct no_waiting candidate node_bin npm_bin bun_bin modules bun_layer nginx_layer node_layer stable_inputs pkg_net image_net shared_import shared_missing package_missing relative_missing media_missing permission was_acknowledged has_receipt queued_failure queue_processing sent_no_ack oldest_timeout no_lease_race due_under_limit monitor unblocked ui_ready time_limit warning denied hooks_ok recovery accepted_media accepted_text manager_auth repository_asset working_asset missing_source cross_import all_imports extract update handler receipt_path supports_v2 shared_helper status_cols unique_scope matched received provider_ok local_receipt outgoing_present no_id event_received callback_error failed_verify auth_error checked isolated regular new_test verified_receipts deployed_ui state_server_ack state_pending state_delivery_ack state_read state_played state_error no_auto_replay health_view no_failed_lookup no_queued_expired sender_running no_failure_after_release messages_synced mgr panel_src sender webhook entry schedule health config manual shared dbcheck webbuild main_base main_branch space clean compose edge_mount db auth rest realtime storage kong web cron edge_functions queue_tick pix_tick workers canceled timeouts delivery unhandled site api ev_network ev_host rt ws dns tls network gateway graphql other healthcheck registered after requires_pairing connect_once pending env global instance loopback bridge https absent same gateway public_api keys_aligned effective_route columns queue_timestamp assets server_git no_stuck app_target conn_main other provider_message_id delivery_status client_id updated_at failed_at sent_at scheduled_for none_active no_duplicate endpoint link callback event_type compose_web image_tag api_dns api_https active_session sync panel_open hook_record hook_set hook_present hook_registered hook_events hook_signed hook_internal hook_external secret_ready internal_kong container_match status_age seen_main ignore fetch_origin space_build project_config front_clean source_ready connected disconnected pairing panel live unavailable api_error unknown manager original different empty_qr qr_call probe_connected probe_other observed lt_1h lt_6h lt_12h lt_24h lt_48h older before_start after_start saved last_disconnect removed replaced timeout conflict unspecified no_reason_recorded no_session ambiguous metadata_unavailable connecting close host_up evolution_up app_up near_boot separate_start new_container existing_container same_window first_closed lookup_failed credential_error session_conflict link_failed first_setup redis_error limit_reached signed_in near_start later service running exited restarting paused created dead unknown prior_restart out_of_memory started_within_48h up_over_48h service_not_found no_matching_events logs_unavailable complete closed reconnecting retries_exhausted session_replaced logged_out logout_event session_removed restart_event bad_session network_error store_error db_disconnected new_qr open one multiple order reason_401 reason_403 reason_408 reason_411 reason_428 reason_440 reason_500 reason_503 reason_515 reason_516".split())
           complete=False
           for line in sys.stdin:
               parts=line.split()

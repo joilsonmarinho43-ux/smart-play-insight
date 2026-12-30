@@ -82,16 +82,16 @@ jobs:
           def check_files():
               return all(not Path(p).is_symlink() and Path(p).resolve().is_relative_to(root) and (match(p,d) if d else not Path(p).exists()) for p,d in previous.items())
           
-          previous={"src/components/customer-panel/CustomerGeneralTab.tsx":"80f27bbce6717ffb6398255b010e3df4ad67ff3c","src/integrations/supabase/types.ts":"60d0b55cd740e2c05e17220f128891d65753278b","src/lib/clientEdit.ts":"ef36a9f4753e823232a17dfa374ed1f41b84b0ad","src/pages/Clients.tsx":"03950c278202a525b722fcbd83d98c842866908a","src/test/customerEditing.test.tsx":"20ebcffafc605e1e0cfbf945208684ada6923bb4","supabase/migrations/20261230170000_client_next_billing.sql":"","supabase/tests/save_client_edit.sql":"e624bdd970258e25746f58094fe27cce32eb9a26"}
-          expected={"src/components/customer-panel/CustomerGeneralTab.tsx":"d48eb7acfa8f529408e6f0310e4e457f3862e22c","src/integrations/supabase/types.ts":"f05d5cfbf0f2b1cda03b445c1c0418dcd202dc2d","src/lib/clientEdit.ts":"8783dfc62a60359b7f101af1fc3871a7289eefec","src/pages/Clients.tsx":"abafae1b42681720ad66a3a8fa1ba3e3d34b6354","src/test/customerEditing.test.tsx":"bc6f5e48e38d0429d3f63a680340903a35fb6487","supabase/migrations/20261230170000_client_next_billing.sql":"f667578cf3322a9b73f29bcb0df76aa487913572","supabase/tests/save_client_edit.sql":"2d744b7985a265c861a5f0a849a6cfc227ac20f6"}
-          commit="ab42eb903acde3bf737fae47672f6464541fa1ee"
+          previous={"src/components/customer-panel/CustomerGeneralTab.tsx":"80f27bbce6717ffb6398255b010e3df4ad67ff3c","src/integrations/supabase/types.ts":"60d0b55cd740e2c05e17220f128891d65753278b","src/lib/clientEdit.ts":"ef36a9f4753e823232a17dfa374ed1f41b84b0ad","src/pages/Clients.tsx":"03950c278202a525b722fcbd83d98c842866908a","src/test/customerEditing.test.tsx":"20ebcffafc605e1e0cfbf945208684ada6923bb4","supabase/tests/save_client_edit.sql":"e624bdd970258e25746f58094fe27cce32eb9a26","supabase/migrations/20261230170000_client_next_billing.sql":""}
+          expected={"src/components/customer-panel/CustomerGeneralTab.tsx":"d48eb7acfa8f529408e6f0310e4e457f3862e22c","src/integrations/supabase/types.ts":"f05d5cfbf0f2b1cda03b445c1c0418dcd202dc2d","src/lib/clientEdit.ts":"8783dfc62a60359b7f101af1fc3871a7289eefec","src/pages/Clients.tsx":"abafae1b42681720ad66a3a8fa1ba3e3d34b6354","src/test/customerEditing.test.tsx":"45c7ba146055e3427d12873e64fc78ae7ba2a189","supabase/tests/save_client_edit.sql":"2d744b7985a265c861a5f0a849a6cfc227ac20f6","supabase/migrations/20261230170000_client_next_billing.sql":"f667578cf3322a9b73f29bcb0df76aa487913572"}
+          commit="e82fe6c96544c5e0096c67ef21c818525fbbf4d0"
           branch="fix/client-plan-due-date-20261230"
           candidate="funecob/web:validated-abafae18783dfc"
           ensure('before',check_files())
           image_before=local(['inspect','--format','{{.Image}}','funecob-web'])
           ensure('tag',image_before==local(['image','inspect','--format','{{.Id}}','funecob/web:validated-03950c22eaf1ed'])==local(['image','inspect','--format','{{.Id}}','funecob/web:latest']))
           stage('origin',lambda:git('fetch','--no-tags','--no-recurse-submodules','origin','refs/heads/'+branch))
-          ensure('version',git('rev-parse','FETCH_HEAD')==commit and git('rev-parse',commit+'^{tree}')=='6e01b8aedc7e22502a8b33ac5e0b29e0ffbbe3dd')
+          ensure('version',git('rev-parse','FETCH_HEAD')==commit and git('rev-parse',commit+'^{tree}')=='2a98cc7b44a7028ae047c1bba934a6d91f092195')
           ensure('files',all(git('rev-parse',commit+':'+p)==h for p,h in expected.items()))
           def preview():
               return local(["run","--network","none","--rm","--entrypoint","sh",candidate,"-c","set -e; cd /usr/share/nginx/html; test -s index.html; for word in next_due_date next_plan_id save_client_edit message_image_url imagem-whatsapp delivery_status; do grep -rl $word assets | head -1 | grep -q .; done; echo ok"],wait=20)=="ok"
@@ -104,7 +104,7 @@ jobs:
               with tempfile.TemporaryDirectory(prefix="fc-ui-") as tmp:
                   paths=['src','public','Dockerfile','.dockerignore','package.json','bun.lock','index.html','nginx.conf','postcss.config.js','tailwind.config.ts','components.json','tsconfig.json','tsconfig.app.json','tsconfig.node.json','vite.config.ts','supabase/functions/_shared']
                   diff=set(git('diff','--name-only',commit,'--','src','public','Dockerfile','index.html','nginx.conf','package.json','bun.lock').splitlines())
-                  ensure('source_scope', not (diff-set(expected)-{'src/test/whatsappSession.test.ts','src/test/whatsappReceipts.test.ts'}))
+                  ensure('source_scope',all(match(p,git('rev-parse',commit+':'+p)) for p in diff-set(expected)))
                   src=sp.check_output(['git','archive','--format=tar',commit,'--',*paths],timeout=25,stderr=sp.DEVNULL)
                   sp.run(['tar','-xf','-','--no-same-owner','-C',tmp],input=src,check=True,timeout=20,stderr=sp.DEVNULL)
                   command=['docker','build','--tag',candidate]

@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Compare app and storage permissions for the active organization
+      - name: Check authorization and compatibility for form changes
         shell: bash
         env:
           VPS_HOST: ${{ secrets.NEXUS_VPS_HOST }}
@@ -48,7 +48,7 @@ jobs:
           def age(ts):
               delta=time.time()-float(ts)
               return "lt_1h" if delta<3600 else "lt_6h" if delta<21600 else "lt_24h" if delta<86400 else "older"
-
+          
           import os, pathlib, shutil
           from pathlib import Path
           root=Path("/root/funecob")
@@ -61,80 +61,36 @@ jobs:
               return Path(path).is_file() and run("git","hash-object",path)==digest
           import json, tempfile, stat
           def app(sql):return db('funecob-db',sql)
-
+          
           def chk(k,q):
               try:flag(k,app(q)=='t')
               except sp.SubprocessError:emitted(k,'error')
-          def route_check(endpoint,method,headers,site,api):
-              s=sp.run(["curl","-si","--max-time","10","-X","OPTIONS","-H","Origin: https://"+site,"-H","Access-Control-Request-Method: "+method,"-H","Access-Control-Request-Headers: "+headers,"https://"+api+endpoint],stdout=sp.PIPE,stderr=sp.DEVNULL,timeout=15).stdout.decode('utf8','ignore').lower()
-              h=re.findall(r"access-control-allow-headers:\s*([^\r\n]*)",s)
-              allow=set(x.strip() for y in h for x in y.split(','))
-              return ('access-control-allow-origin: *' in s or 'access-control-allow-origin: https://'+site in s) and (not(set(headers.split(','))-allow) or '*' in allow) and method.lower() in s
-          env={}
-          for l in Path(".env").read_text().splitlines():
-              k,_,v=l.partition("=")
-              if k in ('API_DOMAIN','APP_DOMAIN'):env[k]=v.strip().strip('"').strip("'")
-          if all(re.fullmatch(r'[a-zA-Z0-9.-]+',env.get(k,'')) for k in ('API_DOMAIN','APP_DOMAIN')):
-              for key,endpoint,method,h in [('rest_cors','/rest/v1/clients','PATCH','apikey,authorization,content-type,content-profile,prefer,x-client-info'),('upload_cors','/storage/v1/object/logos/check/preview.png','POST','apikey,authorization,x-client-info,x-upsert'),('binary_cors','/storage/v1/object/logos/check/preview.png','POST','apikey,authorization,x-client-info,x-upsert,cache-control,content-type')]:
-                  flag(key,route_check(endpoint,method,h,env['APP_DOMAIN'],env['API_DOMAIN']))
           flag("previous_settings",match('src/pages/Settings.tsx','134e88213bb537c6cb72f41aa49ef8789ad9ff68'))
           flag("system_tab",match("src/components/customer-panel/CustomerSystemTab.tsx","221ba35ee4116d0cb9d364c86bcad27625dbca85"))
           flag("route_source",match("src/App.tsx","d8109f6431f2346c639e35879630134475abc57d"))
           flag("front_diff_ok",not set(run("git","diff","--name-only","HEAD","--","src","public").splitlines())-{'src/test/whatsappSession.test.ts','src/test/whatsappReceipts.test.ts','src/pages/WhatsApp.tsx','src/integrations/supabase/types.ts'})
           flag("typed",match("src/integrations/supabase/types.ts","b2d36c2bdbaef0922ec3acb213672075331ac9c2"))
-          scope="""WITH target AS (select distinct organization_id as oid from public.whatsapp_instances where status='connected' and collector_id is null and organization_id is not null) """
-          chk("one_active",scope+"select count(*)=1 from target")
-          for lab,q in [
-          ('photo_in_storage',"select exists(select 1 from storage.objects s join target t on s.name like t.oid::text||'/message-%' where s.bucket_id='logos')"),
-          ('photo_recent',"select exists(select 1 from storage.objects s join target t on s.name like t.oid::text||'/message-%' where s.bucket_id='logos' and s.created_at>now()-interval '3 days')"),
-          ('photo_valid',"select exists(select 1 from storage.objects s join target t on s.name like t.oid::text||'/message-%' where s.bucket_id='logos' and s.metadata->>'mimetype' in ('image/jpeg','image/png') and (s.metadata->>'size')::int between 1 and 2097152)"),
-          ('app_logo',"select exists(select 1 from organizations o join target t on o.id=t.oid where o.logo_url is not null)"),
-          ('active_photo',"select exists(select 1 from organizations o join target t on o.id=t.oid where o.message_image_url is not null)"),
-          ('enabled',"select exists(select 1 from organizations o join target t on o.id=t.oid where o.message_image_enabled)"),
-          ('new_logo',"select exists(select 1 from storage.objects s join target t on s.name like t.oid::text||'/logo-%' where s.bucket_id='logos')"),
-          ('single_member',"select count(*)=1 from organization_members m join target t on t.oid=m.organization_id"),
-          ('member_has_role',"select exists(select 1 from organization_members m join target t on t.oid=m.organization_id where m.role in ('owner','admin'))"),
-          ('has_admin',"select exists(select 1 from organization_members m join target t on t.oid=m.organization_id where public.has_role(m.user_id,'admin'))"),
-          ('several_orgs',"select exists(select 1 from organization_members m join target t on t.oid=m.organization_id where exists(select 1 from organization_members b where b.user_id=m.user_id and b.organization_id<>m.organization_id))"),
-          ('unassigned',"select exists(select 1 from clients c join target t on t.oid=c.organization_id where c.collector_id is null)"),
-          ('recent_edit',"select exists(select 1 from clients c join target t on t.oid=c.organization_id where updated_at>now()-interval '6 hours' and updated_at>created_at+interval '2 min')"),
-          ('plan_exists',"select exists(select 1 from invoices i join target t on t.oid=i.organization_id where i.plan_id is not null and i.status='aberto')"),
-          ('older_plans',"select exists(select 1 from invoices i join target t on t.oid=i.organization_id join plans p on p.id=i.plan_id where i.status='aberto' and not p.active)"),
-          ('billing_finished',"select exists(select 1 from clients c join target t on t.oid=c.organization_id where not exists(select 1 from invoices i where i.status='aberto' and i.client_id=c.id))"),
-          ('stale_short_status',"select exists(select 1 from clients c join target t on t.oid=c.organization_id where status not in ('ativo','inativo'))"),
-          ('phone_country',"select exists(select 1 from clients c join target t on t.oid=c.organization_id where phone like '55%' and length(phone)>11)"),
-          ('records_limit',"select count(*)>1000 from clients c join target t on t.oid=c.organization_id"),
-          ('audit_available',"select exists(select 1 from system_logs s join target t on t.oid=s.organization_id where s.action='client.update')")]:
-              chk(lab,scope+q)
-          for table,alias in [('clients','edit'),('organizations','org'),('invoices','billing'),('objects','photo')]:
-              policies=app("""select coalesce(qual,'')||' '||coalesce(with_check,'') from pg_policies where tablename='"""+table+"' and cmd in ('UPDATE','ALL')").lower()
-              terms=[]
-              for tag,term in [('member','organization_members'),('membership','is_org_member'),('same_group','get_user_org'),('collector','collector_id'),('owner','owner'),('creator','created_by'),('role','has_role'),('self','auth.uid'),('account','is_org_admin'),('admin','admin'),('other_scope','is_member_of_org'),('constant','true')]:
-                  if term in policies:terms.append(tag)
-              emitted(alias,*(terms or ['other']))
-              if table in ('clients','invoices','organizations'):
-                  chk(alias+'_rls',"select relrowsecurity from pg_class where oid='public."+table+"'::regclass")
-                  chk(alias+'_trigger',"select exists(select 1 from pg_trigger where tgrelid='public."+table+"'::regclass and not tgisinternal and (tgtype::int & 16)>0)")
-                  chk(alias+'_grant',"select has_table_privilege('authenticated','public."+table+"','UPDATE')")
-          chk('mime_allowed',"select exists(select 1 from storage.buckets where id='logos' and (allowed_mime_types is null or allowed_mime_types @> ARRAY['image/jpeg','image/png']::text[]))")
-          chk('recent_errors',"select exists(select 1 from system_logs where created_at>now()-interval '1 day' and action ilike '%client%error%')")
-          chk('column_rights',"select has_column_privilege('authenticated','public.clients','collector_id','UPDATE') and has_column_privilege('authenticated','public.organizations','message_image_url','UPDATE')")
-          chk('authenticated_member',"select has_table_privilege('authenticated','public.organization_members','SELECT')")
-          chk('audit_insert',"select exists(select 1 from pg_policies where schemaname='public' and tablename='system_logs' and cmd in ('INSERT','ALL'))")
-          chk('storage_read',"select exists(select 1 from pg_policies where schemaname='storage' and tablename='objects' and cmd in ('SELECT','ALL'))")
-          def recent(c):
-              return sp.run(['docker','logs','--since','5d','--tail','55000','funecob-'+c],stdout=sp.PIPE,stderr=sp.STDOUT,timeout=23).stdout.decode('utf8','ignore').lower().splitlines()
-          for service in ('kong','rest'):
-              log=recent(service)
-              for key,pattern in [('client_patch',r'patch [^ ]*/clients\b'),('org_patch',r'patch [^ ]*/organizations\b'),('photo_upload',r'post [^ ]*/object/logos/'),('invoice_patch',r'patch [^ ]*/invoices\b')]:
-                  found=[line for line in log if re.search(pattern,line)]
-                  if found:
-                      codes=re.findall(r'http/[0-9.]+[" ]+([245][0-9]{2})\b','\n'.join(found))
-                      emitted(key,service,*sorted(set('code_'+code if code in ['200','201','204','400','401','403','404','409','413','422','500'] else 'other' for code in codes)))
-                      if key=='client_patch':
-                          flag("with_return",any('select=' in line for line in found))
-                          flag("with_scope",any('organization_id=eq' in line for line in found))
-          emitted("complete")
+          scope="""WITH target AS (select id as oid from public.organizations where logo_url like '%/branding/sol-da-vida.png') """
+          for key,query in [
+          ('identified',"select count(*)=1 from target"),
+          ('existing_image',"select exists(select 1 from storage.objects s join target t on s.name like t.oid::text||'/message-%' where s.bucket_id='logos' and s.metadata->>'mimetype' in ('image/jpeg','image/png') and (s.metadata->>'size')::int between 1 and 2097152)"),
+          ('managers',"select exists(select 1 from organization_members m join target t on t.oid=m.organization_id where m.role in ('owner','admin'))"),
+          ('collector_manager',"select exists(select 1 from organization_members m join target t on t.oid=m.organization_id where m.role in ('owner','admin') and public.is_collector(m.user_id))"),
+          ('active_collector',"select exists(select 1 from organization_members m join target t on t.oid=m.organization_id join auth.users u on u.id=m.user_id where public.is_collector(m.user_id) and u.last_sign_in_at>now()-interval '30 days')"),
+          ('unassigned',"select exists(select 1 from clients c join target t on c.organization_id=t.oid where collector_id is null)"),
+          ('recent_update',"select exists(select 1 from clients c join target t on c.organization_id=t.oid where c.updated_at>now()-interval '5 days' and c.updated_at>c.created_at+interval '1 minute')"),
+          ('company_match',"select bool_and(get_user_organization_id(user_id)=oid) from organization_members m join target t on t.oid=m.organization_id"),
+          ('code_index',"select exists(select 1 from pg_indexes where tablename='clients' and indexdef ilike '%unique%client_code%')"),
+          ('inv_clock',"select exists(select 1 from information_schema.columns where table_schema='public' and table_name='invoices' and column_name='updated_at')"),
+          ('billing_link',"select exists(select 1 from information_schema.columns where table_schema='public' and table_name='invoices' and column_name='payment_link')"),
+          ('org_clock',"select exists(select 1 from information_schema.columns where table_schema='public' and table_name='organizations' and column_name='updated_at')"),
+          ('edit_rpc_free',"select not exists(select 1 from pg_proc where proname='save_client_edit')"),
+          ('no_photo_link',"select not exists(select 1 from organizations where message_image_url is not null)"),
+          ('supporting_schema',"select count(*)=3 from information_schema.columns where table_schema='public' and table_name='plans' and column_name in ('name','price','active')")]:
+              chk(key,scope+query)
+          flag("no_extra_sources",not set(run("git","ls-files","--others","--exclude-standard","--","src","public").splitlines())-{'src/test/whatsappSession.test.ts','src/test/whatsappReceipts.test.ts'})
+          flag("ui_version",local(['inspect','-f','{{.Config.Image}}','funecob-web']).startswith('funecob/'))
+          emitted('complete')
           PYTHON
           ); then
             echo "CHECK connection_or_diagnostic_failed"
@@ -143,7 +99,7 @@ jobs:
           # A second allow-list on the runner prevents accidental output from remote login scripts.
           python3 -I -B -c '
           import sys
-          allowed=set("ok review complete clients settings org sup types brand logo evo sysTab wa web deployed image_ui image_db img_save img_binary img_convert img_readback writes plan_check client_schema update_scope image_schema image_saved image_active image_distinct active_logo image_stored bucket image_match image_limit storage_policy storage_role storage_folder edit_policy edit_org edit_grant edit_org_grant edit_columns updated_recent legacy_phone legacy_doc legacy_email status_aberto status_pendente status_paid next_invoice one_company app_guard recent_client_log rest kong db storage client_patch org_patch photo_upload success http_400 http_401 http_403 http_404 http_409 http_413 http_422 http_500 http_502 http_503 other rls_error permission_error missing_column upload_error unique_error not_null missing_bucket no_schema observed error rest_cors upload_cors binary_cors photo_in_storage photo_recent photo_valid app_logo active_photo enabled new_logo single_member member_has_role owner has_admin several_orgs unassigned recent_edit plan_exists older_plans billing_finished stale_short_status ativo phone_country records_limit audit_available clients organizations invoices objects member membership same_group collector owner creator role self account admin other_scope constant clients authenticated mime_allowed recent_errors column_rights authenticated authenticated authenticated_member authenticated audit_insert storage_read kong client_patch org_patch photo_upload invoice_patch edit org billing photo edit_trigger edit_rls org_rls org_trigger billing_rls billing_trigger org_grant billing_grant code_200 code_201 code_204 code_400 code_401 code_403 code_404 code_409 code_413 code_422 code_500 one_active".split())
+          allowed=set("ok complete review error previous_settings system_tab route_source front_diff_ok typed identified existing_image managers collector_manager active_collector unassigned recent_update company_match code_index inv_clock billing_link org_clock edit_rpc_free no_photo_link supporting_schema no_extra_sources ui_version".split())
           complete=False
           for line in sys.stdin:
               parts=line.split()

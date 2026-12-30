@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      - name: Compare start times and the last saved provider error
+      - name: Compare live read-only state with the application status
         shell: bash
         env:
           VPS_HOST: ${{ secrets.NEXUS_VPS_HOST }}
@@ -35,109 +35,106 @@ jobs:
               -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$work/known_hosts" \
               -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no -o LogLevel=ERROR \
               "$VPS_HOST" 'python3 -I -B -' 2>/dev/null <<'PYTHON'
-          import datetime as dt
-          import re
           import subprocess as sp
-          from time import time
+          import re, datetime as dt, time
+          def local(args,data=None,wait=12):
+              return sp.check_output(["docker",*args],input=data,timeout=wait,stderr=sp.DEVNULL,text=True).strip()
+          def db(service,sql):
+              stmt="BEGIN READ ONLY; SET LOCAL statement_timeout='2500ms'; SET LOCAL lock_timeout='500ms'; "+sql+"; ROLLBACK;"
+              cli='exec psql -X -w -qAt -v ON_ERROR_STOP=1 -U "$'+'{POSTGRES_USER:-postgres}" -d "$'+'{POSTGRES_DB:-postgres}"'
+              return local(["exec","-i","-u","postgres",service,"sh","-c",cli],stmt)
+          def emitted(category,*parts):
+              print("CHECK",category,*parts)
+          def age(ts):
+              delta=time.time()-float(ts)
+              return "lt_1h" if delta<3600 else "lt_6h" if delta<21600 else "lt_24h" if delta<86400 else "older"
 
-          def docker(*args):
-              return sp.check_output(["docker",*args], text=True, timeout=12, stderr=sp.DEVNULL).strip()
-          def timestamp(value):
-              return dt.datetime.strptime(value[:19],"%Y-%m-%dT%H:%M:%S").replace(tzinfo=dt.timezone.utc).timestamp()
-          def age(value):
-              for boundary,tag in ((1,"lt_1h"),(6,"lt_6h"),(12,"lt_12h"),(24,"lt_24h"),(48,"lt_48h")):
-                  if value < 3600*boundary:
-                      return tag
-              return "older"
-          def mark(label,*tags):
-              print("CHECK",label,*tags)
-
-          # One read-only query on the provider's own database, only when it shares the
-          # same Docker Compose project. Never print a row, a name or an error payload.
-          QUERY = """
-          BEGIN READ ONLY;
-          SET LOCAL statement_timeout = '2500ms';
-          SET LOCAL lock_timeout = '500ms';
-          SELECT "connectionStatus"::text, coalesce("disconnectionReasonCode", 0),
-                 coalesce(floor(extract(epoch from "disconnectionAt"))::bigint,0),
-                 floor(extract(epoch from "updatedAt"))::bigint,
-                 CASE
-                   WHEN "disconnectionObject"::text ILIKE '%device_removed%' THEN 'removed'
-                   WHEN "disconnectionObject"::text ILIKE '%replaced%' THEN 'replaced'
-                   WHEN "disconnectionObject"::text ILIKE '%logged out%' THEN 'logged_out'
-                   WHEN "disconnectionObject"::text ILIKE '%timed out%' THEN 'timeout'
-                   WHEN "disconnectionObject"::text ILIKE '%conflict%' THEN 'conflict'
-                   WHEN "disconnectionObject"::text ILIKE '%Connection Closed%' THEN 'closed'
-                   ELSE 'unspecified'
-                 END
-          FROM public."Instance" WHERE name !~* '(teste|validacao|sandbox|test_code)' LIMIT 2;
-          ROLLBACK;
+          # GET on loopback from the provider process environment. No pairing request.
+          probe=r"""
+          const name = require("node:fs").readFileSync(0,"utf8").trim();
+          const port = Number(process.env.SERVER_PORT||8080);
+          const url = new URL("http://127.0.0.1:"+port+"/instance/connectionState/"+encodeURIComponent(name));
+          async function getState(){
+            if(!process.env.AUTHENTICATION_API_KEY) return "unavailable";
+            const response=await fetch(url, {method:"GET",redirect:"error",signal:AbortSignal.timeout(5000),
+              headers:{apikey:process.env.AUTHENTICATION_API_KEY}});
+            if(!response.ok) return "api_error";
+            const result=await response.json();
+            const state=result.instance?.state || result.state;
+            return ["open","close","connecting","connected","disconnected"].includes(state)?state:"unknown";
+          }
+          getState().then(value=>console.log(value)).catch(()=>console.log("unavailable"));
           """
-          def reason(db,started):
-              cmd = 'exec psql -X -w -qAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
-              r=sp.run(["docker","exec","-i","-u","postgres",db,"sh","-c",cmd],
-                       input=QUERY,text=True,stdout=sp.PIPE,stderr=sp.DEVNULL,timeout=10)
-              if r.returncode:
-                  mark("metadata_unavailable")
-                  return
-              rows=r.stdout.strip().splitlines()
-              if len(rows)!=1:
-                  mark("ambiguous" if rows else "no_session")
-                  return
-              state,code,at,updated,tag=rows[0].split("|")
-              if state in ("open","close","connecting"):
-                  mark("saved",state,age(time()-int(updated)))
-              if int(at)>0:
-                  code="reason_"+code if code in ("401","403","408","411","428","440","500","503","515","516") else "unspecified"
-                  tag=tag if tag in ("removed","replaced","timeout","conflict","closed","logged_out") else "unspecified"
-                  mark("last_disconnect",code,tag,age(time()-int(at)),"before_start" if int(at)<started else "after_start")
-              else:
-                  mark("no_reason_recorded")
-
-          names=docker("ps","--format","{{.Names}}").splitlines()
-          boot=time()-float(open("/proc/uptime").read().split()[0])
-          mark("host_up",age(time()-boot))
-          for name in names:
-              if not re.fullmatch(r'(?:funecob[-_])?evolution(?:[-_]lab)?(?:[-_]api)?(?:[-_]\d+)?',name,re.I):
-                  continue
-              created,started,project=docker("inspect","--format",'{{.Created}}|{{.State.StartedAt}}|{{index .Config.Labels "com.docker.compose.project"}}',name).split("|")
-              start=timestamp(started)
-              mark("evolution_up",age(time()-start),"near_boot" if abs(start-boot)<300 else "separate_start",
-                   "new_container" if abs(start-timestamp(created))<300 else "existing_container")
-              if "funecob-edge-functions" in names:
-                  edge=timestamp(docker("inspect","--format","{{.State.StartedAt}}","funecob-edge-functions"))
-                  mark("app_up",age(time()-edge),"same_window" if abs(start-edge)<300 else "separate_start")
+          names=local(["ps","--format","{{.Names}}"]).splitlines()
+          active=[n for n in names if re.fullmatch(r"(?:funecob[-_])?evolution(?:[-_]lab)?(?:[-_]api)?(?:[-_]\d+)?",n,re.I)]
+          if len(active)!=1:
+              raise SystemExit(1)
+          api=active[0]
+          project=local(["inspect","--format",'{{index .Config.Labels "com.docker.compose.project"}}',api])
+          stores=[n for n in names if project and re.fullmatch(re.escape(project)+r"[-_](?:postgres|postgresql|db)[-_]\d+",n)]
+          if len(stores)!=1:
+              raise SystemExit(1)
+          rows=db(stores[0],"""SELECT name,"connectionStatus" FROM public."Instance" WHERE name !~* '(teste|validacao|sandbox|test_code)' LIMIT 2""").splitlines()
+          if len(rows)!=1:
+              raise SystemExit(1)
+          name,state=rows[0].split('|')
+          if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}',name):
+              raise SystemExit(1)
+          if state in ('open','close','connecting'):
+              emitted("saved",state)
+          try:
+              live=local(["exec","-i",api,"node","-e",probe],name)
+              if live not in ["open","close","connecting","connected","disconnected","unknown","unavailable","api_error"]:
+                  live="unavailable"
+              emitted("live",live)
+          except sp.SubprocessError:
+              emitted("live","unavailable")
+          if "funecob-db" in names:
+              try:
+                  q="SELECT status,extract(epoch from updated_at)::bigint FROM public.whatsapp_instances WHERE name='"+name+"' LIMIT 2"
+                  panel=db("funecob-db",q).splitlines()
+                  if len(panel)==1:
+                      val,when=panel[0].split('|')
+                      if val in ("connected","disconnected","pairing"):
+                          emitted("panel",val,age(when))
+                  else:
+                      emitted("panel","ambiguous")
+              except (ValueError,sp.SubprocessError):
+                  emitted("panel","unavailable")
+          if "funecob-edge-functions" in names:
+              edge="funecob-edge-functions"
+              try:
+                  cmd='p=/home/deno/functions/whatsapp-manager/index.ts; test -r "$p" || exit 1; if sed -n \'/action === "get_qr"/,/action === "reset_session"/p\' "$p" | grep -Fq "/instance/logout/"; then echo original; else echo different; fi'
+                  if local(["exec",edge,"sh","-c",cmd])=="original":
+                      emitted("manager","original")
+                  else:
+                      emitted("manager","different")
+              except sp.SubprocessError:
+                  emitted("manager","unavailable")
               latest={}
-              p=sp.Popen(["docker","logs","--timestamps","--since","48h","--tail","30000",name],
-                  stdout=sp.PIPE,stderr=sp.STDOUT,stdin=sp.DEVNULL)
+              p=sp.Popen(["docker","logs","--timestamps","--since","48h","--tail","40000",edge],stdout=sp.PIPE,stderr=sp.STDOUT,stdin=sp.DEVNULL)
               for raw in p.stdout:
-                  line=raw[:4096].decode("utf-8","ignore").lower()
-                  if not re.match(r"^\d{4}-\d\d-\d\dt\d\d:",line):continue
-                  ts=timestamp(line)
-                  for label,regex in [
-                      ("closed",r"connection closed|not connection|noconnection"),
-                      ("lookup_failed",r"whatsappnumbers.*(?:error|failed)|(?:error|failed).*whatsappnumbers"),
-                      ("logout_event",r"loggedout|device_removed|logoutinstance|logout\.instance|logout/"),
-                      ("credential_error",r"bad session|sessionerror|bad mac|stored credentials were rejected"),
-                      ("session_conflict",r"conflict.*(?:replaced|device_removed)|connectionreplaced"),
-                      ("link_failed",r"failed to connect|connection failure|websocket error|stream:error"),
-                      ("first_setup",r"initial connection closed|awaiting qr"),
-                      ("redis_error",r"redis.*(?:refused|error|disconnected)"),
-                      ("limit_reached",r"reconnect limit reached|reconnectstopped"),
-                      ("signed_in",r"connected to whatsapp|connection opened|whatsapp connected")]:
-                      if re.search(regex,line):
-                          latest[label]=ts
-                          if label=="closed": latest.setdefault("first_closed",ts)
+                  line=raw[:4096].decode("utf-8","ignore")
+                  if not re.match(r"^\d{4}-\d\d-\d\dT\d\d:",line):
+                      continue
+                  tag=None
+                  if "[whatsapp-manager]" in line and ("instance="+name+" " in line or "/"+name in line):
+                      if "QR RESPONSE" in line:
+                          tag="empty_qr" if "qr_len=0 " in line else "qr_call"
+                      elif "state instance=" in line:
+                          tag="probe_connected" if "state=open" in line else "probe_other"
+                      elif "API call failed" in line:
+                          tag="api_error"
+                  if "[baixa-manual]" in line and "connection closed" in line.lower():
+                      tag="closed"
+                  if tag:
+                      latest[tag]=dt.datetime.strptime(line[:19],"%Y-%m-%dT%H:%M:%S").replace(tzinfo=dt.timezone.utc).timestamp()
               if p.wait()==0:
-                  for label,t in sorted(latest.items(),key=lambda x:x[1]):
-                      mark(label,age(time()-t),"near_start" if abs(t-start)<300 else "later")
-              match=[x for x in names if project and re.fullmatch(re.escape(project)+r"[-_](?:db|postgres|postgresql)[-_]\d+",x)]
-              if len(match)==1:
-                  try: reason(match[0],start)
-                  except (ValueError,sp.SubprocessError):mark("metadata_unavailable")
-              else:
-                  mark("metadata_unavailable")
-          mark("complete")
+                  for tag,ts in sorted(latest.items(),key=lambda item:item[1]):
+                      emitted("observed",tag,age(ts))
+                  if not latest:
+                      emitted("no_matching_events")
+          emitted("complete")
           PYTHON
           ); then
             echo "CHECK connection_or_diagnostic_failed"
@@ -146,7 +143,7 @@ jobs:
           # A second allow-list on the runner prevents accidental output from remote login scripts.
           python3 -I -B -c '
           import sys
-          allowed=set("lt_1h lt_6h lt_12h lt_24h lt_48h older before_start after_start saved last_disconnect removed replaced timeout conflict unspecified no_reason_recorded no_session ambiguous metadata_unavailable connecting close host_up evolution_up app_up near_boot separate_start new_container existing_container same_window first_closed lookup_failed credential_error session_conflict link_failed first_setup redis_error limit_reached signed_in near_start later service running exited restarting paused created dead unknown prior_restart out_of_memory started_within_48h up_over_48h service_not_found no_matching_events logs_unavailable complete closed reconnecting retries_exhausted session_replaced logged_out logout_event session_removed restart_event bad_session network_error store_error db_disconnected new_qr open one multiple order reason_401 reason_403 reason_408 reason_411 reason_428 reason_440 reason_500 reason_503 reason_515 reason_516".split())
+          allowed=set("connected disconnected pairing panel live unavailable api_error unknown manager original different empty_qr qr_call probe_connected probe_other observed lt_1h lt_6h lt_12h lt_24h lt_48h older before_start after_start saved last_disconnect removed replaced timeout conflict unspecified no_reason_recorded no_session ambiguous metadata_unavailable connecting close host_up evolution_up app_up near_boot separate_start new_container existing_container same_window first_closed lookup_failed credential_error session_conflict link_failed first_setup redis_error limit_reached signed_in near_start later service running exited restarting paused created dead unknown prior_restart out_of_memory started_within_48h up_over_48h service_not_found no_matching_events logs_unavailable complete closed reconnecting retries_exhausted session_replaced logged_out logout_event session_removed restart_event bad_session network_error store_error db_disconnected new_qr open one multiple order reason_401 reason_403 reason_408 reason_411 reason_428 reason_440 reason_500 reason_503 reason_515 reason_516".split())
           complete=False
           for line in sys.stdin:
               parts=line.split()

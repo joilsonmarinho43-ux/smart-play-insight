@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Confirm session retention and isolate queue failures
+      - name: Test signed callback without any delivery or settlement
         shell: bash
         env:
           VPS_HOST: ${{ secrets.NEXUS_VPS_HOST }}
@@ -113,41 +113,43 @@ jobs:
 
 
           def app(sql):return db('funecob-db',sql)
-          def diag():
-              for key,cond in [('no_stuck',"status='sending'"),('none_active',"status in ('queued','retry') and (scheduled_for is null or scheduled_for<=now())"),('no_duplicate',"status in ('queued','retry') and (provider_message_id is not null or sent_at is not null)"),('no_uncertain',"status in ('queued','retry') and (error_message ilike '%sem confirma%' or error_message ilike '%timeout%' or error_message ilike '%connection closed%')"),('no_recent_failure',"status='failed' and created_at>now()-interval '3 hours'"),('no_backlog',"status in ('queued','retry') and created_at<now()-interval '12 hours'"),('recent_success',"status='sent' and sent_at>now()-interval '3 hours'")]:
-                  flag(key,(app("select count(*) from whatsapp_queue where "+cond)=="0")!=(key=='recent_success'))
-              flag('tenant_scope',app("select count(*) from whatsapp_instances where name='"+name+"' and collector_id is null")=='1')
-              flag('recently_updated',app("select count(*) from whatsapp_instances where name='"+name+"' and updated_at>now()-interval '60 minutes'")=='1')
-              flag('reboot',float(open('/proc/uptime').read().split()[0])>24*3600)
-              flag('last_stable',db(stores[0],"""select count(*) from public."Instance" where "disconnectionAt">now()-interval '12 hours' and name='"""+name+"'")=="0")
-              flag('active_config',app("select count(*) from whatsapp_send_config where organization_id=(select organization_id from whatsapp_instances where name='"+name+"')")=="1")
-              flag('has_migration',app("select count(*) from information_schema.columns where table_name='schema_migrations' and table_schema='public' and column_name='version'")=='1')
-              def read_logs(service):return sp.run(['docker','logs','--since','12h','--tail','16000',service],stdout=sp.PIPE,stderr=sp.STDOUT,timeout=12).stdout.decode("utf8","ignore").lower()
-              edge=read_logs('funecob-edge-functions')
-              for lab,term in [('cancel','worker has been cancelled'),('early','early termination'),('fatal','worker error'),('edge_run','[whatsapp-sender] fatal error'),('callback_seen','webhook_auth_success'),('callback_failed','webhook_auth_failed'),('time_budget','wall clock'),('post_rejected','connection closed')]:
-                  flag(lab,(term not in edge)!=(lab=='callback_seen'))
-              cron=read_logs('funecob-cron')
-              for fn,lab in [('whatsapp-sender','queue_tick'),('pix-ocr-retry','pix_tick')]:
-                  codes=re.findall(re.escape(fn)+r" -> http (\d+)",cron)
-                  flag(lab,len(codes)>0 and all(c.startswith("2") for c in codes[-4:]))
-              logs=read_logs(api)
-              for k,t in [('session_conflict',r"conflict.*(?:replaced|device_removed)|connectionreplaced"),('limit_reached',r"reconnect limit reached|reconnectstopped"),('credential_error',r"bad session|sessionerror|bad mac|stored credentials were rejected"),('redis_error',r"redis.*(?:refused|error|disconnected)"),('logout_event',r"loggedout|device_removed|logoutinstance|logout\.instance|logout/"),('network_error',r"timed out|websocket error|connection failure|failed to connect|stream:error"),('closed','connection closed'),('signed_in','connected to whatsapp|connection opened|whatsapp connected')]:
-                  if re.search(t,logs):emitted("observed",k)
-          diag()
-          evdb=stores[0]
-          stmt="""SELECT EXISTS(SELECT 1 FROM public."Session" s WHERE s."sessionId"=i.id) AS has_session, coalesce(i."ownerJid",'') <> '' FROM public."Instance" i WHERE i.name='"""+name+"'"
-          reg=db(evdb,stmt)
-          flag('registered',reg=='t|t')
-          if live=='close' and state=='open' and reg=='t|t' and cfg['org'] and not cfg['others'] and cfg['state'] in ('disconnected','connected'):
-              reconnect=probe.replace('/instance/connectionState/','/instance/connect/').replace('const state=result.instance?.state || result.state;', 'if(result?.error)return "api_error";if(result?.base64||result?.code||result?.qrcode?.base64)return "requires_pairing";const state=result.instance?.state || result.state;').replace('timeout(5000)','timeout(12500)')
-              result=local(["exec","-i",api,"node","-e",reconnect],name,18)
-              emitted('connect_once',result if result in ('requires_pairing','api_error','open','connecting','close','unavailable') else 'pending')
-              for step in range(5):
-                  time.sleep(3)
-                  live=local(["exec","-i",api,"node","-e",probe],name)
-                  if live in ('open','connected'):
-                      break
-              emitted('after',live if live in ("open","close","connecting","connected","disconnected","unknown","unavailable","api_error") else "unknown")
+          for key,cond in [('no_stuck',"status='sending'"),('none_active',"status in ('queued','retry') and (scheduled_for is null or scheduled_for<=now())"),('no_duplicate',"status in ('queued','retry') and (provider_message_id is not null or sent_at is not null)"),('no_uncertain',"status in ('queued','retry') and error_message ilike '%sem confirma%'"),('no_timeouts',"status in ('queued','retry') and error_message ilike '%timeout%'"),('waiting',"status in ('queued','retry') and error_message ilike '%connection closed%'"),('no_submit',"status in ('queued','retry') and error_message ilike '%sem confirma%' and error_message not ilike '%connection closed%'"),('old_sending',"status='sending' and created_at<now()-interval '20 min'"),('no_backlog',"status in ('queued','retry') and created_at<now()-interval '1 day'")]:
+              flag(key,app("select count(*) from whatsapp_queue where "+cond)=="0")
+          flag("eligible",app("SELECT count(*) from whatsapp_instances where collector_id is null and name='"+name+"'")=="1")
+          flag("booking",app("SELECT count(*) from whatsapp_queue where status in ('queued','retry') and error_message ilike '%connection closed%' and error_message not ilike '%API 500%'")=="0")
+          flag("few_due",app("select count(*)<6 from whatsapp_queue where status in ('queued','retry') and (scheduled_for is null or scheduled_for<now())")=='t')
+          def logs(service):return sp.run(['docker','logs','--since','25m','--tail','8000',service],stdout=sp.PIPE,stderr=sp.STDOUT,timeout=10).stdout.decode('utf8','ignore').lower()
+          edge=logs("funecob-edge-functions")
+          for key,term in [('fatal','worker error'),('early','early termination'),('canceled','cancelled'),('compile','failed to create'),('time_budget','wall clock'),('wall_error','wall clock time limit reached'),('hook_error','[wa-webhook] handle error'),('dns','dns error'),('capacity','insufficient'),('rejected','invalidworkerresponse'),('memory','memory limit'),('authorized','"event":"webhook_auth_success"'),('unsigned','"event":"webhook_auth_failed"')]:
+              if term in edge:emitted("observed",key)
+          cron=logs("funecob-cron")
+          for fn,lab in [('whatsapp-sender','queue_tick'),('pix-ocr-retry','pix_tick')]:
+              codes=re.findall(re.escape(fn)+r" -> http (\d+)",cron)
+              if codes:emitted(lab,*[("ok" if c.startswith("2") else ("timeout" if c=="000" else "status_"+c if c in ("400","401","403","500","502","503","504","546") else "other")) for c in codes[-4:]])
+          flag("clean_app",run('git','diff','--name-only','HEAD','--','src','public','package.json','bun.lock')=='')
+          flag("new_fields",app("select count(*) from information_schema.columns where table_schema='public' and table_name='whatsapp_instances' and column_name in ('recovery_after','recovery_attempts','send_after')")=='0')
+
+          callback=probe.split("async function getState")[0].replace('/instance/connectionState/','/webhook/find/')+"""
+          async function ping(){
+            const resp=await fetch(url,{headers:{apikey:process.env.AUTHENTICATION_API_KEY},redirect:'error',signal:AbortSignal.timeout(4000)});
+            if(!resp.ok)return 'unavailable';
+            const payload=await resp.json();
+            const h=payload?.webhook||payload;
+            if(!h?.enabled||!h.url)return 'absent';
+            const u=new URL(h.url);
+            if(u.origin!=='http://funecob-kong:8000'||u.pathname!=='/functions/v1/whatsapp-webhook'||!u.searchParams.get("secret")||u.username||u.password)return 'other';
+            u.searchParams.set("ping","1");
+            const res=await fetch(u,{method:'GET',redirect:'error',signal:AbortSignal.timeout(6500)});
+            const data=await res.json().catch(()=>({}));
+            return res.ok && data.ok && data.auth==='enabled'?'ok':res.status===401?'credential_error':'api_error';
+          }
+          ping().then(s=>console.log(s)).catch(()=>console.log('unavailable'))
+          """
+          try:
+              ping=local(["exec","-i",api,"node","-e",callback],name,15)
+              if ping in ('ok','other','credential_error','api_error','absent','unavailable'):emitted("callback",ping)
+          except sp.SubprocessError:flag("callback",False)
+          flag("payload",db(stores[0],"""select count(*) from public."Webhook" w join public."Instance" i on w."instanceId"=i.id where i.name='"""+name+"""' and w.events::text ilike '%MESSAGES_UPDATE%' and w."webhookBase64" and not w."webhookByEvents" """)=='1') if db(stores[0],"""select count(*) from information_schema.columns where table_name='Webhook' and column_name in ('webhookBase64','webhookByEvents')""")=='2' else None
           emitted('complete')
           PYTHON
           ); then
@@ -157,7 +159,7 @@ jobs:
           # A second allow-list on the runner prevents accidental output from remote login scripts.
           python3 -I -B -c '
           import sys
-          allowed=set("ok review no_uncertain no_recent_failure no_backlog recent_success tenant_scope recently_updated reboot last_stable active_config has_migration cancel early fatal edge_run callback_seen callback_failed time_budget post_rejected mgr panel_src sender webhook entry schedule health config manual shared dbcheck webbuild main_base main_branch space clean compose edge_mount db auth rest realtime storage kong web cron edge_functions queue_tick pix_tick workers canceled timeouts delivery unhandled site api ev_network ev_host rt ws dns tls network gateway graphql other healthcheck registered after requires_pairing connect_once pending env global instance loopback bridge https absent same gateway public_api keys_aligned effective_route columns queue_timestamp assets server_git no_stuck app_target conn_main other provider_message_id delivery_status client_id updated_at failed_at sent_at scheduled_for none_active no_duplicate endpoint link callback event_type compose_web image_tag api_dns api_https active_session sync panel_open hook_record hook_set hook_present hook_registered hook_events hook_signed hook_internal hook_external secret_ready internal_kong container_match status_age seen_main ignore fetch_origin space_build project_config front_clean source_ready connected disconnected pairing panel live unavailable api_error unknown manager original different empty_qr qr_call probe_connected probe_other observed lt_1h lt_6h lt_12h lt_24h lt_48h older before_start after_start saved last_disconnect removed replaced timeout conflict unspecified no_reason_recorded no_session ambiguous metadata_unavailable connecting close host_up evolution_up app_up near_boot separate_start new_container existing_container same_window first_closed lookup_failed credential_error session_conflict link_failed first_setup redis_error limit_reached signed_in near_start later service running exited restarting paused created dead unknown prior_restart out_of_memory started_within_48h up_over_48h service_not_found no_matching_events logs_unavailable complete closed reconnecting retries_exhausted session_replaced logged_out logout_event session_removed restart_event bad_session network_error store_error db_disconnected new_qr open one multiple order reason_401 reason_403 reason_408 reason_411 reason_428 reason_440 reason_500 reason_503 reason_515 reason_516".split())
+          allowed=set("ok review no_uncertain no_recent_failure no_backlog recent_success tenant_scope recently_updated reboot last_stable active_config has_migration cancel early fatal edge_run callback_seen callback_failed time_budget post_rejected payload no_timeouts waiting no_submit old_sending eligible booking few_due compile wall_error hook_error capacity rejected memory authorized unsigned status_400 status_401 status_403 status_500 status_502 status_503 status_504 status_546 clean_app new_fields mgr panel_src sender webhook entry schedule health config manual shared dbcheck webbuild main_base main_branch space clean compose edge_mount db auth rest realtime storage kong web cron edge_functions queue_tick pix_tick workers canceled timeouts delivery unhandled site api ev_network ev_host rt ws dns tls network gateway graphql other healthcheck registered after requires_pairing connect_once pending env global instance loopback bridge https absent same gateway public_api keys_aligned effective_route columns queue_timestamp assets server_git no_stuck app_target conn_main other provider_message_id delivery_status client_id updated_at failed_at sent_at scheduled_for none_active no_duplicate endpoint link callback event_type compose_web image_tag api_dns api_https active_session sync panel_open hook_record hook_set hook_present hook_registered hook_events hook_signed hook_internal hook_external secret_ready internal_kong container_match status_age seen_main ignore fetch_origin space_build project_config front_clean source_ready connected disconnected pairing panel live unavailable api_error unknown manager original different empty_qr qr_call probe_connected probe_other observed lt_1h lt_6h lt_12h lt_24h lt_48h older before_start after_start saved last_disconnect removed replaced timeout conflict unspecified no_reason_recorded no_session ambiguous metadata_unavailable connecting close host_up evolution_up app_up near_boot separate_start new_container existing_container same_window first_closed lookup_failed credential_error session_conflict link_failed first_setup redis_error limit_reached signed_in near_start later service running exited restarting paused created dead unknown prior_restart out_of_memory started_within_48h up_over_48h service_not_found no_matching_events logs_unavailable complete closed reconnecting retries_exhausted session_replaced logged_out logout_event session_removed restart_event bad_session network_error store_error db_disconnected new_qr open one multiple order reason_401 reason_403 reason_408 reason_411 reason_428 reason_440 reason_500 reason_503 reason_515 reason_516".split())
           complete=False
           for line in sys.stdin:
               parts=line.split()

@@ -8,9 +8,9 @@ jobs:
   connection-health:
     if: github.repository == 'joilsonmarinho43-ux/smart-play-insight' && github.actor == github.repository_owner && github.run_attempt == 1 && !github.event.deleted
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 4
     steps:
-      - name: Check deployment baseline and service health
+      - name: Verify active configuration and resume the existing session once
         shell: bash
         env:
           VPS_HOST: ${{ secrets.NEXUS_VPS_HOST }}
@@ -30,7 +30,7 @@ jobs:
           trap 'rm -f "$work/key" "$work/known_hosts" "$work/known_hosts.old"; rmdir "$work" || true' EXIT
           printf '%s\n' "$VPS_SSH_KEY" > "$work/key"
           unset VPS_SSH_KEY
-          if ! summary=$(timeout 165 ssh -T -i "$work/key" -p "${VPS_PORT:-22}" -l "$VPS_USER" \
+          if ! summary=$(timeout 120 ssh -T -i "$work/key" -p "${VPS_PORT:-22}" -l "$VPS_USER" \
               -o ConnectTimeout=12 -o ConnectionAttempts=1 -o IdentitiesOnly=yes -o BatchMode=yes \
               -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$work/known_hosts" \
               -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no -o LogLevel=ERROR \
@@ -59,44 +59,97 @@ jobs:
               emitted(key,"ok" if cond else "review")
           def match(path,digest):
               return Path(path).is_file() and run("git","hash-object",path)==digest
-          files={"mgr":["supabase/functions/whatsapp-manager/index.ts","e0134ef563ee46e2584c1b16ea481f3115be4720"],"panel_src":["src/pages/WhatsApp.tsx","36b0bbe758f154c25792833dec8ff3f3a4119c93"],"sender":["supabase/functions/whatsapp-sender/index.ts","b4e28b349f982c5ce370219ae02d499cc23cc72e"],"webhook":["supabase/functions/whatsapp-webhook/index.ts","32d8ce7c09eaddfa8d0600434c14c6ad357ebf38"],"entry":["supabase/functions/main/index.ts","de79d824b01b01eddd203395837d3b973841d91b"],"schedule":["deploy/cron/funecob-cron.sh","948c140b9e77d67791af4aea740571ad99d89d40"],"health":["deploy/healthcheck.sh","22d84793331ff0affc5411efa11539c7ccb637ee"],"config":["docker-compose.yml","236c16686d0bcf130c79a28d15490a813c08fc33"],"manual":["supabase/functions/baixa-manual/index.ts","7ae368f8c728e91156b0b3e1e59ea9c0fb4680f7"],"shared":["supabase/functions/_shared/evolutionSend.ts","34a983488f29f6f0b01862bf7cc9b5efccd87808"],"dbcheck":["deploy/lib.sh","ed3226888f78cdc6f8ff82fc3d8bb1e07caa0969"],"webbuild":["Dockerfile","246b2a365590cba9a678d0666c716c5ce74cc282"]}
-          for key,(path,digest) in files.items():
-              flag(key,match(path,digest))
-          flag("main_base",run("git","rev-parse","HEAD")=="3103cbbe3f266ca7964b2add06748d0640456517")
-          flag("main_branch",run("git","branch","--show-current")=="main")
-          flag("clean",not run("git","status","--porcelain","--untracked-files=no"))
-          flag("space",shutil.disk_usage(root).free>1800*1024*1024)
-          flag("compose",bool(run("docker","compose","version")))
-          flag("edge_mount",str(root/"supabase/functions") in local(["inspect","--format",'{{range .Mounts}}{{.Source}} {{end}}',"funecob-edge-functions"]))
-          services="db auth rest realtime storage kong web cron edge-functions".split()
-          for s in services:
+          # GET on loopback from the provider process environment. No pairing request.
+          probe=r"""
+          const name = require("node:fs").readFileSync(0,"utf8").trim();
+          const port = Number(process.env.SERVER_PORT||8080);
+          const url = new URL("http://127.0.0.1:"+port+"/instance/connectionState/"+encodeURIComponent(name));
+          async function getState(){
+            if(!process.env.AUTHENTICATION_API_KEY) return "unavailable";
+            const response=await fetch(url, {method:"GET",redirect:"error",signal:AbortSignal.timeout(5000),
+              headers:{apikey:process.env.AUTHENTICATION_API_KEY}});
+            if(!response.ok) return "api_error";
+            const result=await response.json();
+            const state=result.instance?.state || result.state;
+            return ["open","close","connecting","connected","disconnected"].includes(state)?state:"unknown";
+          }
+          getState().then(value=>console.log(value)).catch(()=>console.log("unavailable"));
+          """
+          names=local(["ps","--format","{{.Names}}"]).splitlines()
+          active=[n for n in names if re.fullmatch(r"(?:funecob[-_])?evolution(?:[-_]lab)?(?:[-_]api)?(?:[-_]\d+)?",n,re.I)]
+          if len(active)!=1:
+              raise SystemExit(1)
+          api=active[0]
+          project=local(["inspect","--format",'{{index .Config.Labels "com.docker.compose.project"}}',api])
+          stores=[n for n in names if project and re.fullmatch(re.escape(project)+r"[-_](?:postgres|postgresql|db)[-_]\d+",n)]
+          if len(stores)!=1:
+              raise SystemExit(1)
+          rows=db(stores[0],"""SELECT name,"connectionStatus" FROM public."Instance" WHERE name !~* '(teste|validacao|sandbox|test_code)' LIMIT 2""").splitlines()
+          if len(rows)!=1:
+              raise SystemExit(1)
+          name,state=rows[0].split('|')
+          if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}',name):
+              raise SystemExit(1)
+          if state in ('open','close','connecting'):
+              emitted("saved",state)
+          live="unavailable"
+          try:
+              live=local(["exec","-i",api,"node","-e",probe],name)
+              if live not in ["open","close","connecting","connected","disconnected","unknown","unavailable","api_error"]:
+                  live="unavailable"
+              emitted("live",live)
+          except sp.SubprocessError:
+              emitted("live","unavailable")
+          import json,urllib.parse
+          confSQL="""SELECT json_build_object('instance',i.api_url,'org',i.organization_id is not null,'state',i.status,'fallback',(select value from global_settings where key='api_host' limit 1),'same',(i.api_key IS NULL OR i.api_key='' OR i.api_key=(select value from global_settings where key='global_api_key' limit 1)),'others',exists(select 1 from whatsapp_instances w where w.organization_id=i.organization_id and w.id<>i.id and w.status='connected')) FROM whatsapp_instances i WHERE i.name='"""+name+"'"
+          cfg=json.loads(db('funecob-db',confSQL))
+          flag('app_target',cfg['org'] and not cfg['others'])
+          if cfg['state'] in ['connected','disconnected','pairing']:emitted('panel',cfg['state'])
+          flag("keys_aligned",bool(cfg.get("same")))
+          env={}
+          for l in Path(".env").read_text().splitlines():
+              k,_,v=l.partition("=")
+              if k in ("EVOLUTION_API_URL","API_DOMAIN","APP_DOMAIN"):
+                  env[k]=v.strip().strip('"').strip("'")
+          flag("public_api",env.get('API_DOMAIN')=='api.funecob.com.br')
+          def label(url):
+              if not url:return 'absent'
+              u=urllib.parse.urlparse(url)
+              if u.scheme=='https':return 'https'
+              if u.hostname=='host.docker.internal':return 'gateway'
+              if u.hostname in ('localhost','127.0.0.1'):return 'loopback'
+              if u.hostname and u.hostname.startswith('172.'):return 'bridge'
+              return 'other'
+          for title,v in [('env',env.get('EVOLUTION_API_URL')),('global',cfg.get('fallback')),('instance',cfg.get('instance'))]:
+              emitted(title,label(v),"same" if v and v.rstrip("/")==str(cfg.get("instance") or cfg.get("fallback") or "").rstrip("/") else "other")
+          target=cfg.get("instance") or cfg.get('fallback') or env.get("EVOLUTION_API_URL")
+          if target and re.fullmatch(r'http://(?:host\.docker\.internal|172\.\d+\.\d+\.\d+|[a-zA-Z0-9_.-]*evolution[a-zA-Z0-9_.-]*):[0-9]{2,5}/?',target):
               try:
-                  ok=local(["inspect","--format","{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}","funecob-"+s]).split()
-                  flag(s.replace("-","_"),ok[0]=="running" and ok[1] in ("none","healthy"))
-              except sp.SubprocessError:flag(s.replace("-","_"),False)
-          def recent(s):
-              p=sp.run(["docker","logs","--since","30m","--tail","1200","funecob-"+s],stdout=sp.PIPE,stderr=sp.STDOUT,timeout=15)
-              return p.stdout.decode('utf-8','ignore').lower()
-          log=recent("cron")
-          for fn,lab in [('whatsapp-sender','queue_tick'),('pix-ocr-retry','pix_tick')]:
-              calls=re.findall(re.escape(fn)+r" -> http (\d+)",log)
-              flag(lab,len(calls)>0 and all(c.startswith("2") for c in calls[-3:]))
-          edge=recent("edge-functions")
-          for term,key in [("worker error","workers"),("worker has been cancelled","canceled"),("wall clock","timeouts"),("failed to send","delivery"),("unhandled","unhandled")]:
-              flag(key,term not in edge)
-          for endpoint,key in [("https://financeiro.funecob.com.br/healthz","site"),("https://api.funecob.com.br/auth/v1/health","api")]:
-              try:flag(key,run("curl","-s","--max-time","8","-o","/dev/null","-w","%{http_code}",endpoint)=="200")
-              except sp.SubprocessError:flag(key,False)
-          if match('deploy/lib.sh','ed3226888f78cdc6f8ff82fc3d8bb1e07caa0969') and match('deploy/healthcheck.sh','22d84793331ff0affc5411efa11539c7ccb637ee'):
-              try:
-                  test=sp.run(['bash','deploy/healthcheck.sh'],stdout=sp.PIPE,stderr=sp.STDOUT,timeout=100)
-                  flag("healthcheck",test.returncode==0)
-                  for line in test.stdout.decode('utf8','ignore').splitlines():
-                      if '[ERRO]' in line:
-                          key=next((k for s,k in [('Evolution a partir','ev_network'),('Evolution API','ev_host'),('Realtime','rt'),('realtime/v1','ws'),('DNS','dns'),('HTTPS','tls'),('Edge','edge_functions'),('conectado a rede','network'),('Kong','gateway'),('Graph','graphql'),('REST','rest'),('Storage','storage')] if s in line),'other')
-                          flag(key,False)
-              except sp.TimeoutExpired:flag('healthcheck',False)
-          emitted("complete")
+                  code=local(["exec","funecob-cron","curl","--max-time","6","-s","-o","/dev/null","-w","%{http_code}",target.rstrip("/")+"/"])
+                  flag("effective_route",code in ("200","401","403"))
+              except sp.SubprocessError:flag("effective_route",False)
+          flag("columns",db("funecob-db","select count(*) from information_schema.columns where table_schema='public' and table_name='whatsapp_queue' and column_name in ('client_id','provider_message_id','delivery_status')")=="3")
+          flag("queue_timestamp",db("funecob-db","select count(*) from information_schema.columns where table_schema='public' and table_name='whatsapp_queue' and column_name='updated_at'")=="1")
+          flag('no_stuck', db('funecob-db',"SELECT count(*) FROM whatsapp_queue WHERE status='sending'")=='0')
+          flag('conn_main', db("funecob-db","select count(*) from whatsapp_instances where name='"+name+"' and collector_id is null")=="1")
+          flag('assets',run("git","hash-object","src/pages/WhatsApp.tsx")=="36b0bbe758f154c25792833dec8ff3f3a4119c93")
+          flag('server_git',run('git','remote','get-url','origin').rstrip('/').removesuffix('.git').endswith('joilsonmarinho43-ux/financeiro-funecob-com-br'))
+
+          evdb=stores[0]
+          stmt="""SELECT EXISTS(SELECT 1 FROM public."Session" s WHERE s."sessionId"=i.id) AS has_session, coalesce(i."ownerJid",'') <> '' FROM public."Instance" i WHERE i.name='"""+name+"'"
+          reg=db(evdb,stmt)
+          flag('registered',reg=='t|t')
+          if live=='close' and state=='open' and reg=='t|t' and cfg['org'] and not cfg['others'] and cfg['state'] in ('disconnected','connected'):
+              reconnect=probe.replace('/instance/connectionState/','/instance/connect/').replace('const state=result.instance?.state || result.state;', 'if(result?.error)return "api_error";if(result?.base64||result?.code||result?.qrcode?.base64)return "requires_pairing";const state=result.instance?.state || result.state;').replace('timeout(5000)','timeout(12500)')
+              result=local(["exec","-i",api,"node","-e",reconnect],name,18)
+              emitted('connect_once',result if result in ('requires_pairing','api_error','open','connecting','close','unavailable') else 'pending')
+              for step in range(5):
+                  time.sleep(3)
+                  live=local(["exec","-i",api,"node","-e",probe],name)
+                  if live in ('open','connected'):
+                      break
+              emitted('after',live if live in ("open","close","connecting","connected","disconnected","unknown","unavailable","api_error") else "unknown")
+          emitted('complete')
           PYTHON
           ); then
             echo "CHECK connection_or_diagnostic_failed"
@@ -105,7 +158,7 @@ jobs:
           # A second allow-list on the runner prevents accidental output from remote login scripts.
           python3 -I -B -c '
           import sys
-          allowed=set("ok review mgr panel_src sender webhook entry schedule health config manual shared dbcheck webbuild main_base main_branch space clean compose edge_mount db auth rest realtime storage kong web cron edge_functions queue_tick pix_tick workers canceled timeouts delivery unhandled site api ev_network ev_host rt ws dns tls network gateway graphql other healthcheck connected disconnected pairing panel live unavailable api_error unknown manager original different empty_qr qr_call probe_connected probe_other observed lt_1h lt_6h lt_12h lt_24h lt_48h older before_start after_start saved last_disconnect removed replaced timeout conflict unspecified no_reason_recorded no_session ambiguous metadata_unavailable connecting close host_up evolution_up app_up near_boot separate_start new_container existing_container same_window first_closed lookup_failed credential_error session_conflict link_failed first_setup redis_error limit_reached signed_in near_start later service running exited restarting paused created dead unknown prior_restart out_of_memory started_within_48h up_over_48h service_not_found no_matching_events logs_unavailable complete closed reconnecting retries_exhausted session_replaced logged_out logout_event session_removed restart_event bad_session network_error store_error db_disconnected new_qr open one multiple order reason_401 reason_403 reason_408 reason_411 reason_428 reason_440 reason_500 reason_503 reason_515 reason_516".split())
+          allowed=set("ok review registered after requires_pairing connect_once pending env global instance loopback bridge https absent same gateway public_api keys_aligned effective_route columns queue_timestamp assets server_git no_stuck app_target conn_main other connected disconnected pairing panel live unavailable api_error unknown manager original different empty_qr qr_call probe_connected probe_other observed lt_1h lt_6h lt_12h lt_24h lt_48h older before_start after_start saved last_disconnect removed replaced timeout conflict unspecified no_reason_recorded no_session ambiguous metadata_unavailable connecting close host_up evolution_up app_up near_boot separate_start new_container existing_container same_window first_closed lookup_failed credential_error session_conflict link_failed first_setup redis_error limit_reached signed_in near_start later service running exited restarting paused created dead unknown prior_restart out_of_memory started_within_48h up_over_48h service_not_found no_matching_events logs_unavailable complete closed reconnecting retries_exhausted session_replaced logged_out logout_event session_removed restart_event bad_session network_error store_error db_disconnected new_qr open one multiple order reason_401 reason_403 reason_408 reason_411 reason_428 reason_440 reason_500 reason_503 reason_515 reason_516".split())
           complete=False
           for line in sys.stdin:
               parts=line.split()

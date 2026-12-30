@@ -8,9 +8,9 @@ jobs:
   connection-health:
     if: github.repository == 'joilsonmarinho43-ux/smart-play-insight' && github.actor == github.repository_owner && github.run_attempt == 1 && !github.event.deleted
     runs-on: ubuntu-latest
-    timeout-minutes: 11
+    timeout-minutes: 7
     steps:
-      - name: Deploy checked form updates with automatic web rollback
+      - name: Verify released web client, service health, tenant permissions and connection
         shell: bash
         env:
           VPS_HOST: ${{ secrets.NEXUS_VPS_HOST }}
@@ -30,7 +30,7 @@ jobs:
           trap 'rm -f "$work/key" "$work/known_hosts" "$work/known_hosts.old"; rmdir "$work" || true' EXIT
           printf '%s\n' "$VPS_SSH_KEY" > "$work/key"
           unset VPS_SSH_KEY
-          if ! summary=$(timeout 525 ssh -T -i "$work/key" -p "${VPS_PORT:-22}" -l "$VPS_USER" \
+          if ! summary=$(timeout 300 ssh -T -i "$work/key" -p "${VPS_PORT:-22}" -l "$VPS_USER" \
               -o ConnectTimeout=12 -o ConnectionAttempts=1 -o IdentitiesOnly=yes -o BatchMode=yes \
               -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$work/known_hosts" \
               -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no -o LogLevel=ERROR \
@@ -65,88 +65,10 @@ jobs:
           def chk(k,q):
               try:flag(k,app(q)=='t')
               except sp.SubprocessError:emitted(k,'error')
-          def ensure(lab,rule):
-              if not rule:
-                  emitted(lab,'review')
-                  emitted('complete')
-                  raise SystemExit(0)
-              emitted(lab,'ok')
-          def stage(lab,fn):
-              try:return fn()
-              except Exception:
-                  ensure(lab,False)
-          def app(sql):return db('funecob-db',sql)
-          def git(*args):return run("git",*args,wait=50)
-          def compose(*args,wait=30):
-              return local(['compose','--env-file','.env','-p','funecob','-f','docker-compose.yml',*args],wait=wait)
-          def check_files():
-              return all(not Path(p).is_symlink() and Path(p).resolve().is_relative_to(root) and (match(p,d) if d else not Path(p).exists()) for p,d in previous.items())
-          
-          previous={"src/components/customer-panel/CustomerGeneralTab.tsx":"9abd4d7d9cecafa7a7b67dc4e08c16063120d778","src/components/customer-panel/CustomerSystemTab.tsx":"221ba35ee4116d0cb9d364c86bcad27625dbca85","src/integrations/supabase/types.ts":"b2d36c2bdbaef0922ec3acb213672075331ac9c2","src/pages/Clients.tsx":"cd8d59ddc31ef05a479291ea48d779584ba397ed","src/pages/Settings.tsx":"134e88213bb537c6cb72f41aa49ef8789ad9ff68","src/pages/WhatsApp.tsx":"57dde469e607388f81190617dcfa91dca1de9ed8","supabase/functions/_shared/organizationBranding_test.ts":"a7d69f3fe39d86b4e3c4a37e5a33c4ae556c5be4","src/lib/clientEdit.ts":"","src/lib/messageImage.ts":"","src/test/customerEditing.test.tsx":"","supabase/migrations/20261230120000_save_client_edit.sql":"","supabase/tests/save_client_edit.sql":""}
           expected={"src/components/customer-panel/CustomerGeneralTab.tsx":"80f27bbce6717ffb6398255b010e3df4ad67ff3c","src/components/customer-panel/CustomerSystemTab.tsx":"adfc7d3f5832035ef2460a196e9ff4fd147389f4","src/integrations/supabase/types.ts":"60d0b55cd740e2c05e17220f128891d65753278b","src/pages/Clients.tsx":"03950c278202a525b722fcbd83d98c842866908a","src/pages/Settings.tsx":"2eaf1ed473a4d552552191ffde77419db85326c6","src/pages/WhatsApp.tsx":"5814febaca211b3607ad07226e7a07576b7e3b46","supabase/functions/_shared/organizationBranding_test.ts":"a688aa99035c43e30e324576079b9685a5eee63a","src/lib/clientEdit.ts":"ef36a9f4753e823232a17dfa374ed1f41b84b0ad","src/lib/messageImage.ts":"6658c709274f53eb58adb7b66ef9874533cfcc64","src/test/customerEditing.test.tsx":"20ebcffafc605e1e0cfbf945208684ada6923bb4","supabase/migrations/20261230120000_save_client_edit.sql":"6c7dbe8318521632a840aaf506721cd1b39c0533","supabase/tests/save_client_edit.sql":"e624bdd970258e25746f58094fe27cce32eb9a26"}
           commit="57b45c7b5f37a1a8ace6cc64167128c610a4ab2e"
           branch="main"
           candidate="funecob/web:validated-03950c22eaf1ed"
-          ensure('before',check_files())
-          image_before=local(['inspect','--format','{{.Image}}','funecob-web'])
-          ensure('tag',image_before==local(['image','inspect','--format','{{.Id}}','funecob/web:validated-57dde469e607'])==local(['image','inspect','--format','{{.Id}}','funecob/web:latest']))
-          stage('origin',lambda:git('fetch','--no-tags','--no-recurse-submodules','origin','refs/heads/'+branch))
-          ensure('version',git('rev-parse','FETCH_HEAD')==commit and git('rev-parse',commit+'^{tree}')=='dd04015c264651ac12eb9c5ced7e2eebef1f96c6')
-          ensure('files',all(git('rev-parse',commit+':'+p)==h for p,h in expected.items()))
-          def preview():
-              return local(["run","--network","none","--rm","--entrypoint","sh",candidate,"-c","set -e; cd /usr/share/nginx/html; test -s index.html; for word in save_client_edit message_image_url imagem-whatsapp delivery_status; do grep -rl $word assets | head -1 | grep -q .; done; echo ok"],wait=20)=="ok"
-          def write_db(sql):
-              cli='exec psql -X -w -qAt -v ON_ERROR_STOP=1 -U "$'+'{POSTGRES_USER:-postgres}" -d "$'+'{POSTGRES_DB:-postgres}"'
-              return local(["exec","-i","-u","postgres","funecob-db","sh","-c",cli],
-                  "BEGIN; SET LOCAL statement_timeout='5s'; SET LOCAL lock_timeout='1500ms';\n"+sql+"\nCOMMIT;")
-          def put_bytes(p,blob,mode):
-              target=Path(p)
-              with tempfile.NamedTemporaryFile(dir=target.parent,delete=False) as fp:
-                  fp.write(blob)
-                  os.fchmod(fp.fileno(),mode)
-                  fp.flush()
-                  os.fsync(fp.fileno())
-              os.replace(fp.name,target)
-          def assert_ok(ok):
-              if not ok: raise RuntimeError()
-          def web_ok():
-              for _ in range(17):
-                  try:
-                      if run("curl","-sS","--max-time","5","-o","/dev/null","-w","%{http_code}","https://financeiro.funecob.com.br/healthz")=="200" and local(['inspect','--format','{{.State.Health.Status}}','funecob-web'])=='healthy':
-                          return True
-                  except sp.SubprocessError:pass
-                  time.sleep(2)
-              return False
-          def switch(image_id):
-              local(['image','tag',image_id,'funecob/web:latest'])
-              compose('up','-d','--no-deps','--no-build','--pull','never','funecob-web',wait=70)
-              assert_ok(local(['inspect','--format','{{.Image}}','funecob-web'])==image_id)
-              assert_ok(web_ok())
-          
-          import fcntl
-          lock=open('/run/lock/funecob-release.lock','a')
-          fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-          ensure('preview',stage('preview',preview))
-          image_new=stage('image',lambda:local(['image','inspect','--format','{{.Id}}',candidate]))
-          ensure('ready',image_new.startswith("sha256:") and check_files())
-          ensure('schema_free',app("select not exists(select 1 from pg_proc where proname='save_client_edit')")=='t')
-          ensure('not_applied',app("select not exists(select 1 from public.schema_migrations where version='20261230120000_save_client_edit.sql')")=='t')
-          ensure('same_group',app("select count(*)=3 from information_schema.columns where table_schema='public' and table_name in ('organizations','clients','invoices') and column_name='updated_at' and data_type='timestamp with time zone'")=='t')
-          originals={p:Path(p).read_bytes() if h else None for p,h in previous.items()}
-          modes={p:stat.S_IMODE(Path(p).stat().st_mode) if h else 0o644 for p,h in previous.items()}
-          archive=Path(tempfile.mkdtemp(prefix="funecob-before-"+commit[:12]+"-",dir="/root"))
-          archive.chmod(0o700)
-          for p,blob in originals.items():
-              if blob is not None:
-                  (archive/p).parent.mkdir(parents=True,exist_ok=True)
-                  (archive/p).write_bytes(blob)
-          (archive/'source.json').write_text(json.dumps(dict(previous=previous,release=commit,old_web=image_before)))
-          tag='funecob/web:before-'+commit[:12]
-          local(['image','tag',image_before,tag])
-          ensure('backup',image_before==local(['image','inspect','--format','{{.Id}}',tag]) and all(not h or match(str(archive/p),h) for p,h in previous.items()))
-          data={p:sp.check_output(['git','show',commit+':'+p],timeout=15,stderr=sp.DEVNULL) for p in expected}
-          ensure('payload',all(sp.check_output(['git','hash-object','--stdin'],input=blob,timeout=10,stderr=sp.DEVNULL).decode().strip()==expected[p] for p,blob in data.items()))
-          migration='supabase/migrations/20261230120000_save_client_edit.sql'
           sig='public.save_client_edit(uuid,uuid,timestamp with time zone,jsonb,jsonb)'
           perm="select has_function_privilege('authenticated','"+sig+"','EXECUTE') and not has_function_privilege('anon','"+sig+"','EXECUTE') and not (select prosecdef from pg_proc where oid='"+sig+"'::regprocedure)"
           def routable():
@@ -172,47 +94,64 @@ jobs:
                   except Exception:pass
                   time.sleep(2)
               return False
-          ensure('still_current',check_files() and local(['inspect','--format','{{.Image}}','funecob-web'])==image_before)
-          phase='schema'
-          touched=[]
-          switched=False
+          
+          flag('release_files',all(match(p,d) for p,d in expected.items()))
+          flag('web_container',local(['inspect','--format','{{.Image}}','funecob-web'])==local(['image','inspect','--format','{{.Id}}',candidate]))
+          flag('web_health',local(['inspect','--format','{{.State.Health.Status}}','funecob-web'])=='healthy')
+          flag('migration',app("select count(*) from public.schema_migrations where version='20261230120000_save_client_edit.sql'")=='1')
+          chk('rls_scope',perm)
+          flag('route',routable())
+          flag('assets',public_ok())
+          chk('session',"""select exists(select 1 from whatsapp_instances i join organizations o on o.id=i.organization_id where o.logo_url like '%/branding/sol-da-vida.png' and i.status='connected' and i.recovery_after is null)""")
+          chk('preserved_photo',"""select exists(select 1 from organizations o where o.logo_url like '%/branding/sol-da-vida.png' and o.message_image_url is null and exists(select 1 from storage.objects s where s.bucket_id='logos' and s.name like o.id::text||'/message-%'))""")
+          chk('waiting_messages',"select not exists(select 1 from whatsapp_queue where status in ('queued','retry') and scheduled_for<now()-interval '2 minutes')")
+          chk('unhealthy_recent',"select not exists(select 1 from whatsapp_queue where status='failed' and created_at>now()-interval '30 minutes')")
           try:
-              write_db(data[migration].decode()+"\nINSERT INTO public.schema_migrations(version) VALUES ('"+Path(migration).name+"');")
-              assert_ok(app(perm)=='t')
-              emitted('schema','ok')
-              phase='route'
-              assert_ok(routable())
-              emitted('route','ok')
-              phase='install'
-              assert_ok(check_files())
-              for p,blob in data.items():
-                  Path(p).parent.mkdir(parents=True,exist_ok=True)
-                  put_bytes(p,blob,modes[p])
-                  touched.append(p)
-              assert_ok(all(match(p,d) for p,d in expected.items()))
-              emitted('install','ok')
-              phase='switch_web'
-              switched=True
-              switch(image_new)
-              emitted('switch_web','ok')
-              phase='public_web'
-              assert_ok(public_ok())
-              emitted('public_web','ok')
-              emitted('published','ok')
-          except Exception:
-              emitted(phase,'review')
-              recovered=True
-              for p in reversed(touched):
-                  try:
-                      if not match(p,expected[p]):recovered=False;continue
-                      if originals[p] is None:Path(p).unlink()
-                      else:put_bytes(p,originals[p],modes[p])
-                  except Exception:recovered=False
-              if switched:
-                  try:switch(image_before)
-                  except Exception:recovered=False
-              flag('rollback_web',recovered and check_files() and local(['inspect','--format','{{.Image}}','funecob-web'])==image_before)
-              flag('schema_added',app("select to_regprocedure('"+sig+"') is not null")=='t')
+              health=sp.run(["bash","deploy/healthcheck.sh"],stdout=sp.PIPE,stderr=sp.STDOUT,timeout=100)
+              flag('health_checks',health.returncode==0)
+          except Exception:emitted("health_checks","error")
+          try:
+              probe=r"""
+              const name = require("node:fs").readFileSync(0,"utf8").trim();
+              const port = Number(process.env.SERVER_PORT||8080);
+              const url = new URL("http://127.0.0.1:"+port+"/instance/connectionState/"+encodeURIComponent(name));
+              async function getState(){
+                if(!process.env.AUTHENTICATION_API_KEY) return "unavailable";
+                const response=await fetch(url, {method:"GET",redirect:"error",signal:AbortSignal.timeout(5000),
+                  headers:{apikey:process.env.AUTHENTICATION_API_KEY}});
+                if(!response.ok) return "api_error";
+                const result=await response.json();
+                const state=result.instance?.state || result.state;
+                return ["open","close","connecting","connected","disconnected"].includes(state)?state:"unknown";
+              }
+              getState().then(value=>console.log(value)).catch(()=>console.log("unavailable"));
+              """
+              names=local(["ps","--format","{{.Names}}"]).splitlines()
+              active=[n for n in names if re.fullmatch(r"(?:funecob[-_])?evolution(?:[-_]lab)?(?:[-_]api)?(?:[-_]\d+)?",n,re.I)]
+              if len(active)!=1:
+                  raise SystemExit(1)
+              api=active[0]
+              project=local(["inspect","--format",'{{index .Config.Labels "com.docker.compose.project"}}',api])
+              stores=[n for n in names if project and re.fullmatch(re.escape(project)+r"[-_](?:postgres|postgresql|db)[-_]\d+",n)]
+              if len(stores)!=1:
+                  raise SystemExit(1)
+              rows=db(stores[0],"""SELECT name,"connectionStatus" FROM public."Instance" WHERE name !~* '(teste|validacao|sandbox|test_code)' LIMIT 2""").splitlines()
+              if len(rows)!=1:
+                  raise SystemExit(1)
+              name,state=rows[0].split('|')
+              if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}',name):
+                  raise SystemExit(1)
+              if state in ('open','close','connecting'):
+                  emitted("saved",state)
+              live="unavailable"
+              try:
+                  live=local(["exec","-i",api,"node","-e",probe],name)
+                  if live not in ["open","close","connecting","connected","disconnected","unknown","unavailable","api_error"]:
+                      live="unavailable"
+                  emitted("live",live)
+              except sp.SubprocessError:
+                  emitted("live","unavailable")
+          except (Exception,SystemExit):emitted('provider','error')
           emitted('complete')
           PYTHON
           ); then
@@ -222,7 +161,7 @@ jobs:
           # A second allow-list on the runner prevents accidental output from remote login scripts.
           python3 -I -B -c '
           import sys
-          allowed=set("ok complete review error before tag origin version files preview image ready schema_free not_applied same_group backup payload still_current schema route install switch_web public_web published rollback_web schema_added".split())
+          allowed=set("ok complete review error release_files web_container web_health migration rls_scope route assets session preserved_photo waiting_messages unhealthy_recent health_checks provider saved open close connecting live connected disconnected unknown unavailable api_error".split())
           complete=False
           for line in sys.stdin:
               parts=line.split()

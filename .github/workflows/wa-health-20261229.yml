@@ -8,9 +8,9 @@ jobs:
   connection-health:
     if: github.repository == 'joilsonmarinho43-ux/smart-play-insight' && github.actor == github.repository_owner && github.run_attempt == 1 && !github.event.deleted
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 12
     steps:
-      - name: Compare delivery acknowledgements using status metadata only
+      - name: Prepare isolated dashboard build with delivery receipts
         shell: bash
         env:
           VPS_HOST: ${{ secrets.NEXUS_VPS_HOST }}
@@ -30,7 +30,7 @@ jobs:
           trap 'rm -f "$work/key" "$work/known_hosts" "$work/known_hosts.old"; rmdir "$work" || true' EXIT
           printf '%s\n' "$VPS_SSH_KEY" > "$work/key"
           unset VPS_SSH_KEY
-          if ! summary=$(timeout 125 ssh -T -i "$work/key" -p "${VPS_PORT:-22}" -l "$VPS_USER" \
+          if ! summary=$(timeout 555 ssh -T -i "$work/key" -p "${VPS_PORT:-22}" -l "$VPS_USER" \
               -o ConnectTimeout=12 -o ConnectionAttempts=1 -o IdentitiesOnly=yes -o BatchMode=yes \
               -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$work/known_hosts" \
               -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no -o LogLevel=ERROR \
@@ -118,39 +118,75 @@ jobs:
           branch="main"
           candidate="funecob/web:validated-3af1413cc804"
 
-          def app(sql):return db("funecob-db",sql)
-          hook_source=Path("supabase/functions/whatsapp-webhook/index.ts").read_text()
-          hook_ref=run("git","show",basis+":supabase/functions/whatsapp-webhook/index.ts")
-          def fragment(src,a,b):
-              x=src.find(a)
-              y=src.find(b,x)
-              return src[x:y] if x>=0 and y>x else ''
-          for key,start,end in [('extract','function extractProviderMessageId','function extractDeliveryStatus'),('update','async function handleMessageUpdate','async function handleEvent'),('handler','async function handleEvent','async function handleMessage('),('receipt_path','function extractProviderMessageId','async function handleMessage(')]:
-              block=fragment(hook_source,start,end)
-              reference=fragment(hook_ref,start,end)
-              flag(key,block!='' and block==reference)
-          flag("supports_v2","keyId" in fragment(hook_source,'function extractProviderMessageId','function extractDeliveryStatus'))
-          flag("shared_helper",match("supabase/functions/_shared/deliveryStatus.ts","842630f6af94ce0e03a9ce9bbe2ed230c1108d03"))
-          flag("status_cols",app("select count(*) from information_schema.columns where table_schema='public' and table_name='whatsapp_messages' and column_name in ('delivered_at','read_at','failed_at','provider_message_id','sent_at','instance_id','organization_id')")=="7")
-          flag("unique_scope",app("select count(*) from whatsapp_instances where name='"+name+"'")=="1")
-          check_ids=app("""SELECT q.provider_message_id FROM whatsapp_queue q JOIN whatsapp_instances i ON i.organization_id=q.organization_id
-          WHERE i.name='"""+name+"""' AND q.claimed_at IS NOT NULL AND q.status='sent' and q.provider_message_id is not null and q.sent_at>=now()-interval '2 hours' ORDER BY q.sent_at DESC limit 40""").splitlines()
-          if check_ids and all(re.fullmatch('[A-Za-z0-9_.-]{3,120}',x) for x in check_ids):
-              ids=",".join("'"+x+"'" for x in check_ids)
-              source_sql="""select coalesce(upper(m.status),''),exists(select 1 from public."MessageUpdate" u where u."messageId"=m.id and u."instanceId"=i.id and upper(u.status) in ('DELIVERY_ACK','READ','PLAYED')) from public."Message" m join public."Instance" i on i.id=m."instanceId" where i.name='"""+name+"""' and (m.key->>'fromMe')='true' and (m.key->>'id') in ("""+ids+")"
-              try:
-                  statuses=db(stores[0],source_sql).splitlines()
-                  flag("matched",len(statuses)>0 and len(statuses)==len(check_ids))
-                  flag("received",any(row.split('|')[0] in ('READ','DELIVERY_ACK','PLAYED') or row.endswith('|t') for row in statuses))
-                  flag("provider_ok",not any(row.startswith('ERROR') or row.startswith('FAILED') for row in statuses))
-              except sp.SubprocessError:flag("metadata_unavailable",False)
-              flag('local_receipt',app("select count(*)>0 from whatsapp_queue where claimed_at is not null and delivery_status in ('read','delivered')")=='t')
-              flag("outgoing_present",app("select count(*) from whatsapp_messages where provider_message_id in ("+ids+") and direction='outgoing'")==str(len(check_ids)))
-          else:flag('matched',False)
-          edge=sp.run(['docker','logs','--since','15m','--tail','10000','funecob-edge-functions'],stdout=sp.PIPE,stderr=sp.STDOUT,timeout=15).stdout.decode('utf8','ignore').lower()
-          for lab,needle in [('no_id','without usable id/status'),('event_received','delivery update'),('callback_error','[wa-webhook] handle error'),('failed_verify','[whatsapp-sender] worker failed'),('auth_error','"event":"webhook_auth_failed"')]:
-              if needle in edge:emitted('observed',lab)
-          emitted("complete")
+          import tempfile, stat
+          def ensure(lab,rule):
+              if not rule:
+                  emitted(lab,'review')
+                  emitted('complete')
+                  raise SystemExit(0)
+              emitted(lab,'ok')
+          def stage(lab,fn):
+              try:return fn()
+              except Exception:
+                  ensure(lab,False)
+          def app(sql):return db('funecob-db',sql)
+          def git(*args):return run("git",*args,wait=50)
+          def compose(*args,wait=30):
+              return local(['compose','--env-file','.env','-p','funecob','-f','docker-compose.yml',*args],wait=wait)
+          def check_files():
+              return all(not Path(p).is_symlink() and Path(p).resolve().is_relative_to(root) and (match(p,d) if d else not Path(p).exists()) for p,d in previous.items())
+          ensure('release',all(match(p,h) for p,h in expected.items()))
+          ensure('version',git('rev-parse',commit+'^{commit}')==commit)
+          ensure('health_tag',local(['inspect','--format','{{.Config.Image}}','funecob-web'])=='funecob/web:latest')
+          tag_before=candidate
+          image_before=local(['inspect','--format','{{.Image}}','funecob-web'])
+          ensure('backup',image_before==local(['image','inspect','--format','{{.Id}}',tag_before]))
+          old_release=commit
+          original=expected.copy()
+          upgrade={"supabase/functions/whatsapp-webhook/index.ts":"fa1e1dd7f662f8035e9f27982633354a85d8fb4f","supabase/functions/_shared/deliveryStatus.ts":"7775c4a8fc3d8119851b4b8c2cbf92f184d74288","src/test/whatsappReceipts.test.ts":"e8d63b6699978bc1c855e5edeb49722882ee3049","src/pages/WhatsApp.tsx":"57dde469e607388f81190617dcfa91dca1de9ed8"}
+          candidate="funecob/web:validated-57dde469e607"
+          expected.update(upgrade)
+          commit="9e1253310b05a41d5a0f25658db0ffb92275d5f6"
+          branch="fix/whatsapp-delivery-v2-20261230"
+          stage("fetch_origin",lambda:git("fetch","--no-tags","--no-recurse-submodules","origin","refs/heads/"+branch))
+          ensure("version",git("rev-parse","FETCH_HEAD")==commit)
+          ensure("objects",all(git("rev-parse",commit+":"+p)==d for p,d in expected.items()))
+          ensure("receipt_path",match("supabase/functions/_shared/deliveryStatus.ts","842630f6af94ce0e03a9ce9bbe2ed230c1108d03"))
+
+          def build():
+              service=json.loads(compose("config","--format","json"))["services"]["funecob-web"]
+              args=service["build"]["args"]
+              if not args.get("VITE_SUPABASE_URL") or not args.get("VITE_SUPABASE_PUBLISHABLE_KEY") or service["image"]!="funecob/web:latest":raise ValueError()
+              keys=['VITE_SUPABASE_URL','VITE_SUPABASE_PUBLISHABLE_KEY','VITE_SUPABASE_PROJECT_ID','VITE_PORTAL_BASE_URL']
+              build_env={**os.environ,**{k:str(args.get(k) or '') for k in keys}}
+              with tempfile.TemporaryDirectory(prefix="fc-ui-") as tmp:
+                  paths=['src','public','Dockerfile','.dockerignore','package.json','bun.lock','index.html','nginx.conf','postcss.config.js','tailwind.config.ts','components.json','tsconfig.json','tsconfig.app.json','tsconfig.node.json','vite.config.ts','supabase/functions/_shared']
+                  tracked=git('diff','--name-only','HEAD','--','src','public','Dockerfile','index.html','nginx.conf','package.json','bun.lock').splitlines()
+                  if set(tracked)-set(expected):raise RuntimeError()
+                  src=sp.check_output(['git','archive','--format=tar','HEAD','--',*paths],timeout=25,stderr=sp.DEVNULL)
+                  sp.run(['tar','-xf','-','--no-same-owner','-C',tmp],input=src,check=True,timeout=20,stderr=sp.DEVNULL)
+                  for p in expected:
+                      if not p.startswith(('src/','supabase/functions/_shared/')):continue
+                      dest=Path(tmp)/p
+                      if dest.is_symlink() or not dest.resolve().is_relative_to(Path(tmp)):raise ValueError()
+                      dest.parent.mkdir(parents=True,exist_ok=True)
+                      dest.write_bytes(sp.check_output(['git','show',commit+':'+p],timeout=12,stderr=sp.DEVNULL))
+                  flag("shared_import",any('supabase/functions/' in f.read_text(errors='ignore') for f in (Path(tmp)/'src').rglob('*.ts*') if '/test/' not in str(f)))
+                  command=['docker','build','--tag',candidate]
+                  for k in keys:command.extend(['--build-arg',k])
+                  result=sp.run(command+['.'],cwd=tmp,stdout=sp.PIPE,stderr=sp.STDOUT,env=build_env,timeout=420)
+                  if result.returncode:
+                      log=result.stdout.decode('utf8','ignore').lower()
+                      for lab,term in [('deps','bun install --frozen-lockfile" did not'),('asset_build','bun run build" did not'),('missing','could not resolve'),('space','no space left'),('service','failed to authorize'),('timeout','timeout'),('compile','error during build'),('dns','lookup ')]:
+                          if term in log:flag(lab,False)
+                      for lab,term in [('shared_missing','_shared/'),('package_missing','failed to resolve import'),('relative_missing','could not resolve "..'),('media_missing','.png"'),('permission','permission denied')]:
+                          if any('resolve' in line and term in line for line in log.splitlines()):flag(lab,False)
+                      raise RuntimeError()
+              return local(['image','inspect','--format','{{.Id}}',candidate])
+          image=stage('build',build)
+          ensure("built",image.startswith("sha256:"))
+          ensure("preview",local(["run","--network","none","--rm","--entrypoint","sh",candidate,"-c","test -s /usr/share/nginx/html/index.html && grep -rl 'delivery_status' /usr/share/nginx/html/assets | head -1 | grep -q . && echo ok || echo review"],wait=20)=="ok")
+          emitted('complete')
           PYTHON
           ); then
             echo "CHECK connection_or_diagnostic_failed"

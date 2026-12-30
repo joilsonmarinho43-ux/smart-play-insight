@@ -8,9 +8,9 @@ jobs:
   connection-health:
     if: github.repository == 'joilsonmarinho43-ux/smart-play-insight' && github.actor == github.repository_owner && github.run_attempt == 1 && !github.event.deleted
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 11
     steps:
-      - name: Verify storage readback and form schema without changing data
+      - name: Build and verify the proposed web release in isolation
         shell: bash
         env:
           VPS_HOST: ${{ secrets.NEXUS_VPS_HOST }}
@@ -30,7 +30,7 @@ jobs:
           trap 'rm -f "$work/key" "$work/known_hosts" "$work/known_hosts.old"; rmdir "$work" || true' EXIT
           printf '%s\n' "$VPS_SSH_KEY" > "$work/key"
           unset VPS_SSH_KEY
-          if ! summary=$(timeout 155 ssh -T -i "$work/key" -p "${VPS_PORT:-22}" -l "$VPS_USER" \
+          if ! summary=$(timeout 540 ssh -T -i "$work/key" -p "${VPS_PORT:-22}" -l "$VPS_USER" \
               -o ConnectTimeout=12 -o ConnectionAttempts=1 -o IdentitiesOnly=yes -o BatchMode=yes \
               -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$work/known_hosts" \
               -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no -o LogLevel=ERROR \
@@ -65,31 +65,63 @@ jobs:
           def chk(k,q):
               try:flag(k,app(q)=='t')
               except sp.SubprocessError:emitted(k,'error')
-          env={}
-          for l in Path(".env").read_text().splitlines():
-              k,_,v=l.partition("=")
-              if k in ('API_DOMAIN','APP_DOMAIN'):env[k]=v.strip().strip('"').strip("'")
-          scope="""WITH target AS (select id as oid from public.organizations where logo_url like '%/branding/sol-da-vida.png') """
-          name=app(scope+"""select s.name from storage.objects s join target t on s.name like t.oid::text||'/message-%' where s.bucket_id='logos' and s.metadata->>'mimetype' in ('image/jpeg','image/png') and (s.metadata->>'size')::int between 1 and 2097152 order by s.created_at desc limit 1""")
-          if re.fullmatch(r'[0-9a-f-]{36}/message-[a-zA-Z0-9_.-]+\.(?:jpe?g|png)',name,re.I) and re.fullmatch(r'[a-zA-Z0-9.-]+',env.get('API_DOMAIN','')):
-              emitted('path_valid')
-              url='https://'+env['API_DOMAIN']+'/storage/v1/object/public/logos/'+name
-              out=sp.run(['curl','--silent','--fail','--max-filesize','2097152','--max-time','10',url],stdout=sp.PIPE,stderr=sp.DEVNULL,timeout=15)
-              flag('asset_available',out.returncode==0 and out.stdout.startswith((bytes.fromhex('ffd8ff'),bytes.fromhex('89504e47'))))
-          else:emitted('path_unknown')
-          chk('attribute_scope',"select count(*)=3 from information_schema.columns where table_schema='public' and table_name in ('organizations','invoices','clients') and column_name='updated_at' and data_type='timestamp with time zone'")
-          chk('db_role',"select has_table_privilege('authenticated','public.clients','UPDATE') and has_table_privilege('authenticated','public.invoices','UPDATE') and has_table_privilege('authenticated','public.plans','SELECT') and has_function_privilege('authenticated','public.get_user_organization_id(uuid)','EXECUTE')")
-          chk('bucket_access',"select exists(select 1 from pg_policies where schemaname='storage' and tablename='objects' and cmd in ('SELECT','ALL') and (qual like '%logos%' or qual='true'))")
-          chk('setting_triggers',"select count(*)=0 from pg_trigger t join pg_proc p on p.oid=t.tgfoid where t.tgrelid='public.organizations'::regclass and not t.tgisinternal and p.prosrc ilike '%message_image%'")
-          chk('client_triggers',"select count(*)=0 from pg_trigger t join pg_proc p on p.oid=t.tgfoid where t.tgrelid='public.clients'::regclass and not t.tgisinternal and p.prosrc ~* 'new[.](name|phone|address|email|client_code|document) *(:=|=)'")
-          chk('audit_match',scope+"""select not exists(select 1 from (select details,created_at from system_logs s join target t on t.oid=s.organization_id where action='client.update' and created_at>now()-interval '5 days') logs join public.clients c on c.id::text=logs.details->>'client_id' where c.updated_at < logs.created_at-interval '10 seconds')""")
-          chk('clean_status',scope+"select not exists(select 1 from public.clients c join target t on t.oid=c.organization_id where c.status not in ('ativo','inativo'))")
-          chk('client_clock',scope+"select not exists(select 1 from public.clients c join target t on t.oid=c.organization_id where c.updated_at is null)")
-          chk('open_link',scope+"select exists(select 1 from public.invoices c join target t on t.oid=c.organization_id where c.status='aberto' and nullif(c.payment_link,'') is not null)")
-          chk('storage_viewer',"select has_table_privilege('authenticated','storage.objects','SELECT')")
-          chk('storage_writer',"select has_table_privilege('authenticated','storage.objects','INSERT')")
-          flag("general_source",match("src/components/customer-panel/CustomerGeneralTab.tsx","9abd4d7d9cecafa7a7b67dc4e08c16063120d778"))
-          flag("test_source",match("supabase/functions/_shared/organizationBranding_test.ts","a7d69f3fe39d86b4e3c4a37e5a33c4ae556c5be4"))
+          def ensure(lab,rule):
+              if not rule:
+                  emitted(lab,'review')
+                  emitted('complete')
+                  raise SystemExit(0)
+              emitted(lab,'ok')
+          def stage(lab,fn):
+              try:return fn()
+              except Exception:
+                  ensure(lab,False)
+          def app(sql):return db('funecob-db',sql)
+          def git(*args):return run("git",*args,wait=50)
+          def compose(*args,wait=30):
+              return local(['compose','--env-file','.env','-p','funecob','-f','docker-compose.yml',*args],wait=wait)
+          def check_files():
+              return all(not Path(p).is_symlink() and Path(p).resolve().is_relative_to(root) and (match(p,d) if d else not Path(p).exists()) for p,d in previous.items())
+          
+          previous={"src/components/customer-panel/CustomerGeneralTab.tsx":"9abd4d7d9cecafa7a7b67dc4e08c16063120d778","src/components/customer-panel/CustomerSystemTab.tsx":"221ba35ee4116d0cb9d364c86bcad27625dbca85","src/integrations/supabase/types.ts":"b2d36c2bdbaef0922ec3acb213672075331ac9c2","src/pages/Clients.tsx":"cd8d59ddc31ef05a479291ea48d779584ba397ed","src/pages/Settings.tsx":"134e88213bb537c6cb72f41aa49ef8789ad9ff68","src/pages/WhatsApp.tsx":"57dde469e607388f81190617dcfa91dca1de9ed8","supabase/functions/_shared/organizationBranding_test.ts":"a7d69f3fe39d86b4e3c4a37e5a33c4ae556c5be4","src/lib/clientEdit.ts":"","src/lib/messageImage.ts":"","src/test/customerEditing.test.tsx":"","supabase/migrations/20261230120000_save_client_edit.sql":"","supabase/tests/save_client_edit.sql":""}
+          expected={"src/components/customer-panel/CustomerGeneralTab.tsx":"80f27bbce6717ffb6398255b010e3df4ad67ff3c","src/components/customer-panel/CustomerSystemTab.tsx":"adfc7d3f5832035ef2460a196e9ff4fd147389f4","src/integrations/supabase/types.ts":"60d0b55cd740e2c05e17220f128891d65753278b","src/pages/Clients.tsx":"d1512c7c520ba55fd61095b99aa73735621eaed6","src/pages/Settings.tsx":"2eaf1ed473a4d552552191ffde77419db85326c6","src/pages/WhatsApp.tsx":"5814febaca211b3607ad07226e7a07576b7e3b46","supabase/functions/_shared/organizationBranding_test.ts":"a688aa99035c43e30e324576079b9685a5eee63a","src/lib/clientEdit.ts":"ef36a9f4753e823232a17dfa374ed1f41b84b0ad","src/lib/messageImage.ts":"6658c709274f53eb58adb7b66ef9874533cfcc64","src/test/customerEditing.test.tsx":"d87554b86612c79c4b41e46d26a30a5ab0eac2de","supabase/migrations/20261230120000_save_client_edit.sql":"6c7dbe8318521632a840aaf506721cd1b39c0533","supabase/tests/save_client_edit.sql":"e624bdd970258e25746f58094fe27cce32eb9a26"}
+          commit="989fb11da655ab310fa8cd5cd659c0f2686648d9"
+          branch="fix/client-save-whatsapp-image-20261230"
+          candidate="funecob/web:validated-d1512c72eaf1ed"
+          ensure('before',check_files())
+          image_before=local(['inspect','--format','{{.Image}}','funecob-web'])
+          ensure('tag',image_before==local(['image','inspect','--format','{{.Id}}','funecob/web:validated-57dde469e607'])==local(['image','inspect','--format','{{.Id}}','funecob/web:latest']))
+          stage('origin',lambda:git('fetch','--no-tags','--no-recurse-submodules','origin','refs/heads/'+branch))
+          ensure('version',git('rev-parse','FETCH_HEAD')==commit and git('rev-parse',commit+'^{tree}')=='2766505c8842cde5bec0d5ada2c6034bd8df10a5')
+          ensure('files',all(git('rev-parse',commit+':'+p)==h for p,h in expected.items()))
+          def preview():
+              return local(["run","--network","none","--rm","--entrypoint","sh",candidate,"-c","set -e; cd /usr/share/nginx/html; test -s index.html; for word in save_client_edit message_image_url imagem-whatsapp delivery_status; do grep -rl $word assets | head -1 | grep -q .; done; echo ok"],wait=20)=="ok"
+          def build():
+              service=json.loads(compose("config","--format","json"))["services"]["funecob-web"]
+              args=service["build"]["args"]
+              if not args.get("VITE_SUPABASE_URL") or not args.get("VITE_SUPABASE_PUBLISHABLE_KEY") or service["image"]!="funecob/web:latest":raise ValueError()
+              keys=['VITE_SUPABASE_URL','VITE_SUPABASE_PUBLISHABLE_KEY','VITE_SUPABASE_PROJECT_ID','VITE_PORTAL_BASE_URL']
+              build_env={**os.environ,**{k:str(args.get(k) or '') for k in keys}}
+              with tempfile.TemporaryDirectory(prefix="fc-ui-") as tmp:
+                  paths=['src','public','Dockerfile','.dockerignore','package.json','bun.lock','index.html','nginx.conf','postcss.config.js','tailwind.config.ts','components.json','tsconfig.json','tsconfig.app.json','tsconfig.node.json','vite.config.ts','supabase/functions/_shared']
+                  diff=set(git('diff','--name-only',commit,'--','src','public','Dockerfile','index.html','nginx.conf','package.json','bun.lock').splitlines())
+                  ensure('source_scope', not (diff-set(expected)-{'src/test/whatsappSession.test.ts','src/test/whatsappReceipts.test.ts'}))
+                  src=sp.check_output(['git','archive','--format=tar',commit,'--',*paths],timeout=25,stderr=sp.DEVNULL)
+                  sp.run(['tar','-xf','-','--no-same-owner','-C',tmp],input=src,check=True,timeout=20,stderr=sp.DEVNULL)
+                  command=['docker','build','--tag',candidate]
+                  for k in keys:command.extend(['--build-arg',k])
+                  result=sp.run(command+['.'],cwd=tmp,stdout=sp.PIPE,stderr=sp.STDOUT,env=build_env,timeout=420)
+                  if result.returncode:
+                      log=result.stdout.decode('utf8','ignore').lower()
+                      for lab,term in [('deps','bun install --frozen-lockfile" did not'),('asset_build','bun run build" did not'),('missing','could not resolve'),('space','no space left'),('service','failed to authorize'),('timeout','timeout'),('compile','error during build'),('dns','lookup ')]:
+                          if term in log:flag(lab,False)
+                      for lab,term in [('shared_missing','_shared/'),('package_missing','failed to resolve import'),('relative_missing','could not resolve "..'),('media_missing','.png"'),('permission','permission denied')]:
+                          if any('resolve' in line and term in line for line in log.splitlines()):flag(lab,False)
+                      raise RuntimeError()
+              return local(['image','inspect','--format','{{.Id}}',candidate])
+          
+          image=stage('build',build)
+          ensure('built',image.startswith('sha256:'))
+          ensure('preview',stage('preview',preview))
           emitted('complete')
           PYTHON
           ); then
@@ -99,7 +131,7 @@ jobs:
           # A second allow-list on the runner prevents accidental output from remote login scripts.
           python3 -I -B -c '
           import sys
-          allowed=set("ok complete review error path_valid asset_available path_unknown attribute_scope db_role bucket_access setting_triggers client_triggers audit_match clean_status client_clock open_link storage_viewer storage_writer general_source test_source".split())
+          allowed=set("ok complete review error before tag origin version files build built preview source_scope deps asset_build missing space service timeout compile dns shared_missing package_missing relative_missing media_missing permission".split())
           complete=False
           for line in sys.stdin:
               parts=line.split()

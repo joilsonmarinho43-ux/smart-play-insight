@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Test signed callback without any delivery or settlement
+      - name: Verify authenticated media settings and pending delivery safeguards
         shell: bash
         env:
           VPS_HOST: ${{ secrets.NEXUS_VPS_HOST }}
@@ -129,6 +129,13 @@ jobs:
           flag("clean_app",run('git','diff','--name-only','HEAD','--','src','public','package.json','bun.lock')=='')
           flag("new_fields",app("select count(*) from information_schema.columns where table_schema='public' and table_name='whatsapp_instances' and column_name in ('recovery_after','recovery_attempts','send_after')")=='0')
 
+          flag("fallback",app("select count(*) from whatsapp_queue where status in ('queued','retry') and error_message ilike '%connection closed%' and error_message not ilike 'baixa-manual fallback:%'")=="0")
+          flag("waiting_only",app("select count(*) from whatsapp_queue where status in ('queued','retry') and (scheduled_for is null or scheduled_for<=now()) and (error_message is null or (error_message not ilike '%connection closed%' and error_message not ilike '%Aguardando reconex%'))")=="0")
+          flag("unique_queue",app("""select count(*) from (select organization_id, phone, message from whatsapp_queue where status in ('queued','retry') group by 1,2,3 having count(*)>1) d""")=="0")
+          flag("distinct_outgoing",app("""select count(*) from whatsapp_queue q join whatsapp_messages m on m.organization_id=q.organization_id and right(regexp_replace(m.phone,'[^0-9]','','g'),8)=right(regexp_replace(q.phone,'[^0-9]','','g'),8) and m.message=q.message and m.status in ('sent','delivered','read') and m.sent_at>=q.created_at-interval '12 hours' where q.status in ('queued','retry')""")=="0")
+          flag("local_build",run("git","ls-files","--","src/pages/WhatsApp.tsx")=="src/pages/WhatsApp.tsx")
+          flag("clock_day",app("select (now() at time zone 'America/Sao_Paulo')::time between time '08:00' and time '18:00'")=="t")
+
           callback=probe.split("async function getState")[0].replace('/instance/connectionState/','/webhook/find/')+"""
           async function ping(){
             const resp=await fetch(url,{headers:{apikey:process.env.AUTHENTICATION_API_KEY},redirect:'error',signal:AbortSignal.timeout(4000)});
@@ -141,16 +148,28 @@ jobs:
             u.searchParams.set("ping","1");
             const res=await fetch(u,{method:'GET',redirect:'error',signal:AbortSignal.timeout(6500)});
             const data=await res.json().catch(()=>({}));
-            return res.ok && data.ok && data.auth==='enabled'?'ok':res.status===401?'credential_error':'api_error';
+            if(!res.ok||!data.ok||data.auth!=='enabled')return 'credential_error';
+            if (h.webhookBase64===true || h.base64===true) return 'ok';
+            if (h.enabled!==true || !Array.isArray(h.events)||h.events.length!==2||!h.events.includes('MESSAGES_UPSERT')||!h.events.includes('MESSAGES_UPDATE')||h.webhookByEvents||h.byEvents||Object.keys(h.headers||{}).length) return 'other';
+            if (h.webhookBase64!==false && h.base64!==false)return 'absent';
+            const set = new URL(url);
+            set.pathname=set.pathname.replace('/webhook/find/','/webhook/set/');
+            const configured=await fetch(set,{method:'POST',headers:{apikey:process.env.AUTHENTICATION_API_KEY,'Content-Type':'application/json'},
+              body:JSON.stringify({webhook:{enabled:true,url:h.url,base64:true,byEvents:false,events:h.events}}),signal:AbortSignal.timeout(5000),redirect:'error'});
+            if(!configured.ok)return 'api_error';
+            return 'ok';
           }
           ping().then(s=>console.log(s)).catch(()=>console.log('unavailable'))
           """
           try:
-              ping=local(["exec","-i",api,"node","-e",callback],name,15)
+              ping=local(["exec","-i",api,"node","-e",callback],name,23)
               if ping in ('ok','other','credential_error','api_error','absent','unavailable'):emitted("callback",ping)
           except sp.SubprocessError:flag("callback",False)
-          flag("payload",db(stores[0],"""select count(*) from public."Webhook" w join public."Instance" i on w."instanceId"=i.id where i.name='"""+name+"""' and w.events::text ilike '%MESSAGES_UPDATE%' and w."webhookBase64" and not w."webhookByEvents" """)=='1') if db(stores[0],"""select count(*) from information_schema.columns where table_name='Webhook' and column_name in ('webhookBase64','webhookByEvents')""")=='2' else None
-          emitted('complete')
+
+          for lab,filter_sql in [('images','w."webhookBase64"'),('grouped','not w."webhookByEvents"'),('delivery_events',"w.events::text ilike '%MESSAGES_UPDATE%'"),('two_events',"jsonb_array_length(w.events::jsonb)=2")]:
+              try:flag(lab,db(stores[0],"""select count(*) from public."Webhook" w join public."Instance" i on w."instanceId"=i.id where i.name='"""+name+"' and "+filter_sql)=='1')
+              except sp.SubprocessError:pass
+          emitted("complete")
           PYTHON
           ); then
             echo "CHECK connection_or_diagnostic_failed"
@@ -159,7 +178,7 @@ jobs:
           # A second allow-list on the runner prevents accidental output from remote login scripts.
           python3 -I -B -c '
           import sys
-          allowed=set("ok review no_uncertain no_recent_failure no_backlog recent_success tenant_scope recently_updated reboot last_stable active_config has_migration cancel early fatal edge_run callback_seen callback_failed time_budget post_rejected payload no_timeouts waiting no_submit old_sending eligible booking few_due compile wall_error hook_error capacity rejected memory authorized unsigned status_400 status_401 status_403 status_500 status_502 status_503 status_504 status_546 clean_app new_fields mgr panel_src sender webhook entry schedule health config manual shared dbcheck webbuild main_base main_branch space clean compose edge_mount db auth rest realtime storage kong web cron edge_functions queue_tick pix_tick workers canceled timeouts delivery unhandled site api ev_network ev_host rt ws dns tls network gateway graphql other healthcheck registered after requires_pairing connect_once pending env global instance loopback bridge https absent same gateway public_api keys_aligned effective_route columns queue_timestamp assets server_git no_stuck app_target conn_main other provider_message_id delivery_status client_id updated_at failed_at sent_at scheduled_for none_active no_duplicate endpoint link callback event_type compose_web image_tag api_dns api_https active_session sync panel_open hook_record hook_set hook_present hook_registered hook_events hook_signed hook_internal hook_external secret_ready internal_kong container_match status_age seen_main ignore fetch_origin space_build project_config front_clean source_ready connected disconnected pairing panel live unavailable api_error unknown manager original different empty_qr qr_call probe_connected probe_other observed lt_1h lt_6h lt_12h lt_24h lt_48h older before_start after_start saved last_disconnect removed replaced timeout conflict unspecified no_reason_recorded no_session ambiguous metadata_unavailable connecting close host_up evolution_up app_up near_boot separate_start new_container existing_container same_window first_closed lookup_failed credential_error session_conflict link_failed first_setup redis_error limit_reached signed_in near_start later service running exited restarting paused created dead unknown prior_restart out_of_memory started_within_48h up_over_48h service_not_found no_matching_events logs_unavailable complete closed reconnecting retries_exhausted session_replaced logged_out logout_event session_removed restart_event bad_session network_error store_error db_disconnected new_qr open one multiple order reason_401 reason_403 reason_408 reason_411 reason_428 reason_440 reason_500 reason_503 reason_515 reason_516".split())
+          allowed=set("ok review no_uncertain no_recent_failure no_backlog recent_success tenant_scope recently_updated reboot last_stable active_config has_migration cancel early fatal edge_run callback_seen callback_failed time_budget post_rejected payload no_timeouts waiting no_submit old_sending eligible booking few_due compile wall_error hook_error capacity rejected memory authorized unsigned status_400 status_401 status_403 status_500 status_502 status_503 status_504 status_546 clean_app new_fields fallback waiting_only unique_queue distinct_outgoing images grouped delivery_events two_events clock_day local_build mgr panel_src sender webhook entry schedule health config manual shared dbcheck webbuild main_base main_branch space clean compose edge_mount db auth rest realtime storage kong web cron edge_functions queue_tick pix_tick workers canceled timeouts delivery unhandled site api ev_network ev_host rt ws dns tls network gateway graphql other healthcheck registered after requires_pairing connect_once pending env global instance loopback bridge https absent same gateway public_api keys_aligned effective_route columns queue_timestamp assets server_git no_stuck app_target conn_main other provider_message_id delivery_status client_id updated_at failed_at sent_at scheduled_for none_active no_duplicate endpoint link callback event_type compose_web image_tag api_dns api_https active_session sync panel_open hook_record hook_set hook_present hook_registered hook_events hook_signed hook_internal hook_external secret_ready internal_kong container_match status_age seen_main ignore fetch_origin space_build project_config front_clean source_ready connected disconnected pairing panel live unavailable api_error unknown manager original different empty_qr qr_call probe_connected probe_other observed lt_1h lt_6h lt_12h lt_24h lt_48h older before_start after_start saved last_disconnect removed replaced timeout conflict unspecified no_reason_recorded no_session ambiguous metadata_unavailable connecting close host_up evolution_up app_up near_boot separate_start new_container existing_container same_window first_closed lookup_failed credential_error session_conflict link_failed first_setup redis_error limit_reached signed_in near_start later service running exited restarting paused created dead unknown prior_restart out_of_memory started_within_48h up_over_48h service_not_found no_matching_events logs_unavailable complete closed reconnecting retries_exhausted session_replaced logged_out logout_event session_removed restart_event bad_session network_error store_error db_disconnected new_qr open one multiple order reason_401 reason_403 reason_408 reason_411 reason_428 reason_440 reason_500 reason_503 reason_515 reason_516".split())
           complete=False
           for line in sys.stdin:
               parts=line.split()

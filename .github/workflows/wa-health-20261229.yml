@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 11
     steps:
-      - name: Build and verify the proposed web release in isolation
+      - name: Deploy checked form updates with automatic web rollback
         shell: bash
         env:
           VPS_HOST: ${{ secrets.NEXUS_VPS_HOST }}
@@ -30,7 +30,7 @@ jobs:
           trap 'rm -f "$work/key" "$work/known_hosts" "$work/known_hosts.old"; rmdir "$work" || true' EXIT
           printf '%s\n' "$VPS_SSH_KEY" > "$work/key"
           unset VPS_SSH_KEY
-          if ! summary=$(timeout 540 ssh -T -i "$work/key" -p "${VPS_PORT:-22}" -l "$VPS_USER" \
+          if ! summary=$(timeout 525 ssh -T -i "$work/key" -p "${VPS_PORT:-22}" -l "$VPS_USER" \
               -o ConnectTimeout=12 -o ConnectionAttempts=1 -o IdentitiesOnly=yes -o BatchMode=yes \
               -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$work/known_hosts" \
               -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no -o LogLevel=ERROR \
@@ -84,8 +84,8 @@ jobs:
           
           previous={"src/components/customer-panel/CustomerGeneralTab.tsx":"80f27bbce6717ffb6398255b010e3df4ad67ff3c","src/integrations/supabase/types.ts":"60d0b55cd740e2c05e17220f128891d65753278b","src/lib/clientEdit.ts":"ef36a9f4753e823232a17dfa374ed1f41b84b0ad","src/pages/Clients.tsx":"03950c278202a525b722fcbd83d98c842866908a","src/test/customerEditing.test.tsx":"20ebcffafc605e1e0cfbf945208684ada6923bb4","supabase/tests/save_client_edit.sql":"e624bdd970258e25746f58094fe27cce32eb9a26","supabase/migrations/20261230170000_client_next_billing.sql":""}
           expected={"src/components/customer-panel/CustomerGeneralTab.tsx":"d48eb7acfa8f529408e6f0310e4e457f3862e22c","src/integrations/supabase/types.ts":"f05d5cfbf0f2b1cda03b445c1c0418dcd202dc2d","src/lib/clientEdit.ts":"8783dfc62a60359b7f101af1fc3871a7289eefec","src/pages/Clients.tsx":"abafae1b42681720ad66a3a8fa1ba3e3d34b6354","src/test/customerEditing.test.tsx":"45c7ba146055e3427d12873e64fc78ae7ba2a189","supabase/tests/save_client_edit.sql":"2d744b7985a265c861a5f0a849a6cfc227ac20f6","supabase/migrations/20261230170000_client_next_billing.sql":"f667578cf3322a9b73f29bcb0df76aa487913572"}
-          commit="e82fe6c96544c5e0096c67ef21c818525fbbf4d0"
-          branch="fix/client-plan-due-date-20261230"
+          commit="fee925a685ffd91e771f06e14520467725300afc"
+          branch="main"
           candidate="funecob/web:validated-abafae18783dfc"
           ensure('before',check_files())
           image_before=local(['inspect','--format','{{.Image}}','funecob-web'])
@@ -95,33 +95,125 @@ jobs:
           ensure('files',all(git('rev-parse',commit+':'+p)==h for p,h in expected.items()))
           def preview():
               return local(["run","--network","none","--rm","--entrypoint","sh",candidate,"-c","set -e; cd /usr/share/nginx/html; test -s index.html; for word in next_due_date next_plan_id save_client_edit message_image_url imagem-whatsapp delivery_status; do grep -rl $word assets | head -1 | grep -q .; done; echo ok"],wait=20)=="ok"
-          def build():
-              service=json.loads(compose("config","--format","json"))["services"]["funecob-web"]
-              args=service["build"]["args"]
-              if not args.get("VITE_SUPABASE_URL") or not args.get("VITE_SUPABASE_PUBLISHABLE_KEY") or service["image"]!="funecob/web:latest":raise ValueError()
-              keys=['VITE_SUPABASE_URL','VITE_SUPABASE_PUBLISHABLE_KEY','VITE_SUPABASE_PROJECT_ID','VITE_PORTAL_BASE_URL']
-              build_env={**os.environ,**{k:str(args.get(k) or '') for k in keys}}
-              with tempfile.TemporaryDirectory(prefix="fc-ui-") as tmp:
-                  paths=['src','public','Dockerfile','.dockerignore','package.json','bun.lock','index.html','nginx.conf','postcss.config.js','tailwind.config.ts','components.json','tsconfig.json','tsconfig.app.json','tsconfig.node.json','vite.config.ts','supabase/functions/_shared']
-                  diff=set(git('diff','--name-only',commit,'--','src','public','Dockerfile','index.html','nginx.conf','package.json','bun.lock').splitlines())
-                  ensure('source_scope',all(match(p,git('rev-parse',commit+':'+p)) for p in diff-set(expected)))
-                  src=sp.check_output(['git','archive','--format=tar',commit,'--',*paths],timeout=25,stderr=sp.DEVNULL)
-                  sp.run(['tar','-xf','-','--no-same-owner','-C',tmp],input=src,check=True,timeout=20,stderr=sp.DEVNULL)
-                  command=['docker','build','--tag',candidate]
-                  for k in keys:command.extend(['--build-arg',k])
-                  result=sp.run(command+['.'],cwd=tmp,stdout=sp.PIPE,stderr=sp.STDOUT,env=build_env,timeout=420)
-                  if result.returncode:
-                      log=result.stdout.decode('utf8','ignore').lower()
-                      for lab,term in [('deps','bun install --frozen-lockfile" did not'),('asset_build','bun run build" did not'),('missing','could not resolve'),('space','no space left'),('service','failed to authorize'),('timeout','timeout'),('compile','error during build'),('dns','lookup ')]:
-                          if term in log:flag(lab,False)
-                      for lab,term in [('shared_missing','_shared/'),('package_missing','failed to resolve import'),('relative_missing','could not resolve "..'),('media_missing','.png"'),('permission','permission denied')]:
-                          if any('resolve' in line and term in line for line in log.splitlines()):flag(lab,False)
-                      raise RuntimeError()
-              return local(['image','inspect','--format','{{.Id}}',candidate])
+          def write_db(sql):
+              cli='exec psql -X -w -qAt -v ON_ERROR_STOP=1 -U "$'+'{POSTGRES_USER:-postgres}" -d "$'+'{POSTGRES_DB:-postgres}"'
+              return local(["exec","-i","-u","postgres","funecob-db","sh","-c",cli],
+                  "BEGIN; SET LOCAL statement_timeout='5s'; SET LOCAL lock_timeout='1500ms';\n"+sql+"\nCOMMIT;")
+          def put_bytes(p,blob,mode):
+              target=Path(p)
+              with tempfile.NamedTemporaryFile(dir=target.parent,delete=False) as fp:
+                  fp.write(blob)
+                  os.fchmod(fp.fileno(),mode)
+                  fp.flush()
+                  os.fsync(fp.fileno())
+              os.replace(fp.name,target)
+          def assert_ok(ok):
+              if not ok: raise RuntimeError()
+          def web_ok():
+              for _ in range(17):
+                  try:
+                      if run("curl","-sS","--max-time","5","-o","/dev/null","-w","%{http_code}","https://financeiro.funecob.com.br/healthz")=="200" and local(['inspect','--format','{{.State.Health.Status}}','funecob-web'])=='healthy':
+                          return True
+                  except sp.SubprocessError:pass
+                  time.sleep(2)
+              return False
+          def switch(image_id):
+              local(['image','tag',image_id,'funecob/web:latest'])
+              compose('up','-d','--no-deps','--no-build','--pull','never','funecob-web',wait=70)
+              assert_ok(local(['inspect','--format','{{.Image}}','funecob-web'])==image_id)
+              assert_ok(web_ok())
           
-          image=stage('build',build)
-          ensure('built',image.startswith('sha256:'))
+          import fcntl
+          lock=open('/run/lock/funecob-release.lock','a')
+          fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
           ensure('preview',stage('preview',preview))
+          image_new=stage('image',lambda:local(['image','inspect','--format','{{.Id}}',candidate]))
+          ensure('ready',image_new.startswith("sha256:") and check_files())
+          ensure('schema_free',match('supabase/migrations/20261230120000_save_client_edit.sql','6c7dbe8318521632a840aaf506721cd1b39c0533') and app("select count(*) from pg_proc where proname='save_client_edit' and not prosecdef")=='1' and app("select count(*) from information_schema.columns where table_schema='public' and table_name='clients' and column_name in ('next_plan_id','next_due_date')")=='0')
+          ensure('not_applied',app("select not exists(select 1 from public.schema_migrations where version='20261230170000_client_next_billing.sql')")=='t')
+          ensure('same_group',app("select count(*)=3 from information_schema.columns where table_schema='public' and table_name in ('organizations','clients','invoices') and column_name='updated_at' and data_type='timestamp with time zone'")=='t')
+          originals={p:Path(p).read_bytes() if h else None for p,h in previous.items()}
+          modes={p:stat.S_IMODE(Path(p).stat().st_mode) if h else 0o644 for p,h in previous.items()}
+          archive=Path(tempfile.mkdtemp(prefix="funecob-before-"+commit[:12]+"-",dir="/root"))
+          archive.chmod(0o700)
+          for p,blob in originals.items():
+              if blob is not None:
+                  (archive/p).parent.mkdir(parents=True,exist_ok=True)
+                  (archive/p).write_bytes(blob)
+          (archive/'source.json').write_text(json.dumps(dict(previous=previous,release=commit,old_web=image_before)))
+          tag='funecob/web:before-'+commit[:12]
+          local(['image','tag',image_before,tag])
+          ensure('backup',image_before==local(['image','inspect','--format','{{.Id}}',tag]) and all(not h or match(str(archive/p),h) for p,h in previous.items()))
+          data={p:sp.check_output(['git','show',commit+':'+p],timeout=15,stderr=sp.DEVNULL) for p in expected}
+          ensure('payload',all(sp.check_output(['git','hash-object','--stdin'],input=blob,timeout=10,stderr=sp.DEVNULL).decode().strip()==expected[p] for p,blob in data.items()))
+          migration='supabase/migrations/20261230170000_client_next_billing.sql'
+          sig='public.save_client_edit(uuid,uuid,timestamp with time zone,jsonb,jsonb)'
+          perm="select has_function_privilege('authenticated','"+sig+"','EXECUTE') and not has_function_privilege('anon','"+sig+"','EXECUTE') and not (select prosecdef from pg_proc where oid='"+sig+"'::regprocedure)"
+          def routable():
+              for _ in range(12):
+                  try:
+                      # Null identifiers are rejected before any row is accessed.
+                      check="""curl --max-time 5 -sS -H 'Content-Type: application/json' --data-binary @- http://funecob-rest:3000/rpc/save_client_edit"""
+                      body=local(['exec','-i','funecob-cron','sh','-c',check],json.dumps(dict(p_org=None,p_client=None,p_version=None,p_patch={},p_invoice={})))
+                      if json.loads(body).get('code')=='42501':return True
+                  except Exception:pass
+                  time.sleep(2)
+              return False
+          def public_ok():
+              url='https://financeiro.funecob.com.br/'
+              for _ in range(5):
+                  try:
+                      live=run('curl','--max-time','9','-fsS','-H','Cache-Control: no-cache',url)
+                      idx=local(['exec','funecob-web','cat','/usr/share/nginx/html/index.html'])
+                      path=re.search(r'src="(/assets/[\w.-]+\.js)"',idx)
+                      if not path or path.group(1) not in live:continue
+                      source=run('curl','--compressed','--max-time','18','-fsS',url.rstrip('/')+path.group(1),wait=22)
+                      if all(key in source for key in ['next_plan_id','next_due_date','save_client_edit','imagem-whatsapp','message_image_url','delivery_status']):return True
+                  except Exception:pass
+                  time.sleep(2)
+              return False
+          ensure('still_current',check_files() and local(['inspect','--format','{{.Image}}','funecob-web'])==image_before)
+          phase='schema'
+          touched=[]
+          switched=False
+          try:
+              write_db(data[migration].decode()+"\nINSERT INTO public.schema_migrations(version) VALUES ('"+Path(migration).name+"');")
+              assert_ok(app(perm)=='t')
+              assert_ok(app("select count(*) from information_schema.columns where table_schema='public' and table_name='clients' and column_name in ('next_plan_id','next_due_date')")=='2')
+              emitted('schema','ok')
+              phase='route'
+              assert_ok(routable())
+              emitted('route','ok')
+              phase='install'
+              assert_ok(check_files())
+              for p,blob in data.items():
+                  Path(p).parent.mkdir(parents=True,exist_ok=True)
+                  put_bytes(p,blob,modes[p])
+                  touched.append(p)
+              assert_ok(all(match(p,d) for p,d in expected.items()))
+              emitted('install','ok')
+              phase='switch_web'
+              switched=True
+              switch(image_new)
+              emitted('switch_web','ok')
+              phase='public_web'
+              assert_ok(public_ok())
+              emitted('public_web','ok')
+              emitted('published','ok')
+          except Exception:
+              emitted(phase,'review')
+              recovered=True
+              for p in reversed(touched):
+                  try:
+                      if not match(p,expected[p]):recovered=False;continue
+                      if originals[p] is None:Path(p).unlink()
+                      else:put_bytes(p,originals[p],modes[p])
+                  except Exception:recovered=False
+              if switched:
+                  try:switch(image_before)
+                  except Exception:recovered=False
+              flag('rollback_web',recovered and check_files() and local(['inspect','--format','{{.Image}}','funecob-web'])==image_before)
+              flag('schema_added',app("select count(*) from information_schema.columns where table_schema='public' and table_name='clients' and column_name in ('next_plan_id','next_due_date')")=='2')
           emitted('complete')
           PYTHON
           ); then
@@ -131,7 +223,7 @@ jobs:
           # A second allow-list on the runner prevents accidental output from remote login scripts.
           python3 -I -B -c '
           import sys
-          allowed=set("ok complete review error before tag origin version files build built preview source_scope deps asset_build missing space service timeout compile dns shared_missing package_missing relative_missing media_missing permission".split())
+          allowed=set("ok complete review error before tag origin version files preview image ready schema_free not_applied same_group backup payload still_current schema route install switch_web public_web published rollback_web schema_added".split())
           complete=False
           for line in sys.stdin:
               parts=line.split()
